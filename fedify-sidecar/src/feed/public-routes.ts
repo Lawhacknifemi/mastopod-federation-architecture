@@ -319,10 +319,25 @@ function mapToAtPost(item: any): any {
   };
 }
 
+// Short-lived cache of introspection results so authenticating a request is not a network hop to
+// ActivityPods every time. Positive hits live at most INTROSPECTION_CACHE_TTL_MS (and never past the
+// token's own expiry); failures are cached only briefly so a fresh login is picked up quickly, and
+// transport errors are never cached.
+const INTROSPECTION_CACHE_TTL_MS = 30_000;
+const INTROSPECTION_NEGATIVE_TTL_MS = 5_000;
+const INTROSPECTION_CACHE_MAX = 5_000;
+const introspectionCache = new Map<string, { result: { active: boolean; webId?: string }; until: number }>();
+
 async function introspectToken(token: string): Promise<{ active: boolean; webId?: string }> {
+  const cacheKey = crypto.createHash("sha256").update(token).digest("hex");
+  const cached = introspectionCache.get(cacheKey);
+  if (cached && cached.until > Date.now()) {
+    return cached.result;
+  }
+
   const activityPodsUrl = (process.env["ACTIVITYPODS_URL"] || "http://activitypods:3000").replace(/\/$/, "");
   const activityPodsToken = process.env["ACTIVITYPODS_TOKEN"] || "";
-  
+
   try {
     const response = await fetch(`${activityPodsUrl}/api/internal/oauth/introspect`, {
       method: "POST",
@@ -338,67 +353,42 @@ async function introspectToken(token: string): Promise<{ active: boolean; webId?
     }
 
     const data = await response.json() as any;
-    if (data && data.active) {
-      return { active: true, webId: data.sub || data.canonical_account_id };
+    const active = Boolean(data && data.active);
+    const result: { active: boolean; webId?: string } = active
+      ? { active: true, webId: data.sub || data.canonical_account_id }
+      : { active: false };
+
+    const tokenExpiresInMs = typeof data?.exp === "number" ? data.exp * 1000 - Date.now() : Infinity;
+    const ttl = active
+      ? Math.min(INTROSPECTION_CACHE_TTL_MS, tokenExpiresInMs)
+      : INTROSPECTION_NEGATIVE_TTL_MS;
+    if (ttl > 0) {
+      if (introspectionCache.size >= INTROSPECTION_CACHE_MAX) {
+        introspectionCache.clear();
+      }
+      introspectionCache.set(cacheKey, { result, until: Date.now() + ttl });
     }
+    return result;
   } catch (e) {
     console.error("Introspection request failed:", e);
   }
   return { active: false };
 }
 
+// The sidecar never validates a session token itself: only ActivityPods holds the means to verify
+// (and mint) one, so a compromised sidecar cannot forge a user session. See the auth design doc.
 async function getAuthedWebId(req: FastifyRequest): Promise<string | undefined> {
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith("Bearer ")) {
     return undefined;
   }
   const token = authHeader.substring(7).trim();
-
-  // Try verifying as local HMAC token first (bypassing OIDC)
-  const hmacWebId = verifyHmacToken(token);
-  if (hmacWebId) {
-    return hmacWebId;
+  if (!token) {
+    return undefined;
   }
 
   const intro = await introspectToken(token);
   return intro.active ? intro.webId : undefined;
-}
-
-function verifyHmacToken(token: string): string | null {
-  const secretKey = process.env["ACTIVITYPODS_TOKEN"] || "";
-  if (!secretKey) return null;
-
-  try {
-    const parts = token.split(".");
-    if (parts.length !== 2) return null;
-    const base64Payload = parts[0];
-    const signature = parts[1];
-    if (!base64Payload || !signature) return null;
-
-    const expectedSignature = crypto
-      .createHmac("sha256", secretKey)
-      .update(base64Payload)
-      .digest("base64url");
-
-    if (signature !== expectedSignature) {
-      return null;
-    }
-
-    const payloadStr = Buffer.from(base64Payload, "base64url").toString("utf8");
-    const payload = JSON.parse(payloadStr);
-
-    if (!payload.actorUri || typeof payload.exp !== "number") {
-      return null;
-    }
-
-    if (payload.exp < Date.now()) {
-      return null;
-    }
-
-    return payload.actorUri;
-  } catch (err) {
-    return null;
-  }
 }
 
 async function findRepostUri(webId: string, subjectUri: string): Promise<string | undefined> {
