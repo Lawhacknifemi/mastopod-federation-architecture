@@ -22,3 +22,6 @@ fedify-sidecar/interop/ap/runtime/akkoma/lib/*
 fedify-sidecar/loadtest/results/
 memory/
 .codex-tmp/
+
+# Local debug dump: contained private keys. Never commit.
+ldp_create_debug.txt
