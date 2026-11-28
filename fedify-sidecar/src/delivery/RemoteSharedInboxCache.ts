@@ -16,7 +16,9 @@
  *
  * - Only https: actor document URLs are fetched (never plain http).
  * - The resolved sharedInbox URL is validated to be a well-formed https: URL
- *   with no embedded credentials.
+ *   with no embedded credentials, on the same origin as the actor document. One
+ *   actor's document decides delivery for a whole domain, so it must not be able
+ *   to redirect that domain's deliveries elsewhere.
  * - Response bodies are capped at MAX_ACTOR_BODY_BYTES to prevent memory DOS.
  * - All fetch errors are swallowed and treated as "no sharedInbox", so the
  *   caller always falls back to per-inbox delivery.
@@ -151,11 +153,13 @@ export class RemoteSharedInboxCache {
 
   private domainCacheKey(domain: string): string {
     const digest = createHash("sha256").update(domain.toLowerCase()).digest("hex");
-    return `ap:shared-inbox:v1:${digest}`;
+    // v2: v1 read the wrong field and cached "no sharedInbox" for every domain.
+    return `ap:shared-inbox:v2:${digest}`;
   }
 
   /**
-   * Fetch the actor document at `actorUrl` and return its `sharedInbox` field.
+   * Fetch the actor document at `actorUrl` and return its shared inbox
+   * (`endpoints.sharedInbox`, where ActivityPub puts it).
    *
    * All errors (network, HTTP status, parse, validation) return null.
    * Response bodies exceeding MAX_ACTOR_BODY_BYTES are discarded.
@@ -192,16 +196,7 @@ export class RemoteSharedInboxCache {
       const doc = JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown;
       if (!doc || typeof doc !== "object" || Array.isArray(doc)) return null;
 
-      const record = doc as Record<string, unknown>;
-      const raw = record["sharedInbox"];
-      if (typeof raw !== "string" || raw.trim().length === 0) return null;
-
-      // Validate: must be well-formed https: URL with no embedded credentials.
-      const parsed = new URL(raw.trim());
-      if (parsed.protocol !== "https:") return null;
-      if (parsed.username || parsed.password) return null;
-
-      return parsed.toString();
+      return extractSharedInbox(doc as Record<string, unknown>, actorUrl);
     } catch {
       return null;
     }
@@ -211,6 +206,34 @@ export class RemoteSharedInboxCache {
 // ============================================================================
 // Module-level helper (pure, no I/O)
 // ============================================================================
+
+/**
+ * Read an actor document's shared inbox. ActivityPub nests it under `endpoints`;
+ * a top-level `sharedInbox` is accepted for servers that publish it there.
+ *
+ * Returns null unless it is an https: URL, without credentials, on the same
+ * origin as the actor document.
+ *
+ * Exported for testing.
+ */
+export function extractSharedInbox(actor: Record<string, unknown>, actorUrl: string): string | null {
+  const endpoints = actor["endpoints"];
+  const nested = endpoints && typeof endpoints === "object" && !Array.isArray(endpoints)
+    ? (endpoints as Record<string, unknown>)["sharedInbox"]
+    : undefined;
+  const raw = nested ?? actor["sharedInbox"];
+  if (typeof raw !== "string" || raw.trim().length === 0) return null;
+
+  try {
+    const parsed = new URL(raw.trim());
+    if (parsed.protocol !== "https:") return null;
+    if (parsed.username || parsed.password) return null;
+    if (parsed.origin !== new URL(actorUrl).origin) return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
 
 /**
  * Derive the actor document URL from a per-actor inbox URL by stripping the
