@@ -391,16 +391,16 @@ async function getAuthedWebId(req: FastifyRequest): Promise<string | undefined> 
   return intro.active ? intro.webId : undefined;
 }
 
-async function findRepostUri(webId: string, subjectUri: string): Promise<string | undefined> {
+/** userAuth is the caller's own Authorization header: reading their outbox is done as them. */
+async function findRepostUri(webId: string, subjectUri: string, userAuth: string): Promise<string | undefined> {
   const activityPodsUrl = (process.env["ACTIVITYPODS_URL"] || "http://activitypods:3000").replace(/\/$/, "");
-  const activityPodsToken = process.env["ACTIVITYPODS_TOKEN"] || "";
 
   try {
     const response = await fetch(
       `${activityPodsUrl}/api/internal/social/outbox?actorUri=${encodeURIComponent(webId)}&page=1&pageSize=100`,
       {
         headers: {
-          "Authorization": `Bearer ${activityPodsToken}`
+          "Authorization": userAuth
         }
       }
     );
@@ -905,6 +905,8 @@ export function registerPublicFeedRoutes(app: FastifyInstance, deps: PublicFeedR
       reply.code(401).send({ error: "unauthorized", message: "Authentication required" });
       return;
     }
+    // Acting for this user uses their own token; the service token is not allowed to.
+    const userAuth = req.headers.authorization as string;
 
     const body = parseRequestBody(req.body);
     const subjectUri = body.objectUri || body.atUri;
@@ -952,7 +954,7 @@ export function registerPublicFeedRoutes(app: FastifyInstance, deps: PublicFeedR
         const response = await fetch(`${activityPodsUrl}/api/internal/social/outbox`, {
           method: "POST",
           headers: {
-            "Authorization": `Bearer ${activityPodsToken}`,
+            "Authorization": userAuth,
             "Content-Type": "application/json"
           },
           body: JSON.stringify({
@@ -1006,7 +1008,7 @@ export function registerPublicFeedRoutes(app: FastifyInstance, deps: PublicFeedR
           const res = await fetch(`${activityPodsUrl}/api/internal/social/atproto-record`, {
             method: "POST",
             headers: {
-              "Authorization": `Bearer ${activityPodsToken}`,
+              "Authorization": userAuth,
               "Content-Type": "application/json"
             },
             body: JSON.stringify({
@@ -1056,6 +1058,8 @@ export function registerPublicFeedRoutes(app: FastifyInstance, deps: PublicFeedR
       reply.code(401).send({ error: "unauthorized", message: "Authentication required" });
       return;
     }
+    // Acting for this user uses their own token; the service token is not allowed to.
+    const userAuth = req.headers.authorization as string;
 
     const body = parseRequestBody(req.body);
     const subjectUri = body.objectUri || body.atUri;
@@ -1069,7 +1073,7 @@ export function registerPublicFeedRoutes(app: FastifyInstance, deps: PublicFeedR
 
     let repostUri = body.repostUri;
     if (!repostUri) {
-      repostUri = await findRepostUri(webId, subjectUri);
+      repostUri = await findRepostUri(webId, subjectUri, userAuth);
     }
 
     try {
@@ -1081,7 +1085,7 @@ export function registerPublicFeedRoutes(app: FastifyInstance, deps: PublicFeedR
         await fetch(`${activityPodsUrl}/api/internal/social/outbox`, {
           method: "POST",
           headers: {
-            "Authorization": `Bearer ${activityPodsToken}`,
+            "Authorization": userAuth,
             "Content-Type": "application/json"
           },
           body: JSON.stringify({
@@ -1152,6 +1156,8 @@ export function registerPublicFeedRoutes(app: FastifyInstance, deps: PublicFeedR
       reply.code(401).send({ error: "unauthorized", message: "Authentication required" });
       return;
     }
+    // Acting for this user uses their own token; the service token is not allowed to.
+    const userAuth = req.headers.authorization as string;
 
     const body = parseRequestBody(req.body);
     const { content, postType = "note", name, summary, hashtags = [], attachments = [], targetProtocol = "all" } = body;
@@ -1168,11 +1174,28 @@ export function registerPublicFeedRoutes(app: FastifyInstance, deps: PublicFeedR
     const normalizedTargetProtocol = (targetProtocol === "atproto" || targetProtocol === "activitypods") ? targetProtocol : "all";
 
     try {
+      // The post is published later, by PostSyncWorker, without the user's token. Ask ActivityPods
+      // now for a permit covering exactly this post.
+      const grantResponse = await fetch(`${activityPodsUrl}/api/internal/social/delivery-grant`, {
+        method: "POST",
+        headers: { "Authorization": userAuth, "Content-Type": "application/json" },
+        body: JSON.stringify({ actorUri: webId, ref: objectUri }),
+      });
+      if (!grantResponse.ok) {
+        const refused = grantResponse.status === 401 || grantResponse.status === 403;
+        reply.code(refused ? grantResponse.status : 502).send({
+          error: refused ? "forbidden" : "upstream_unavailable",
+          message: refused ? "You are not allowed to post as this account" : "Could not queue the post",
+        });
+        return;
+      }
+      const { grant } = (await grantResponse.json()) as { grant: string };
+
       // Save post metadata to local PG cache
       await pool.query(
         `INSERT INTO local_cache_posts (
-          id, actor_uri, content, post_type, name, summary, hashtags, attachments, target_protocol, synced_to_fuseki
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, FALSE)`,
+          id, actor_uri, content, post_type, name, summary, hashtags, attachments, target_protocol, delivery_grant, synced_to_fuseki
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, FALSE)`,
         [
           postId,
           webId,
@@ -1183,6 +1206,7 @@ export function registerPublicFeedRoutes(app: FastifyInstance, deps: PublicFeedR
           hashtags,
           JSON.stringify(attachments),
           normalizedTargetProtocol,
+          grant,
         ]
       );
 
@@ -1368,6 +1392,8 @@ export function registerPublicFeedRoutes(app: FastifyInstance, deps: PublicFeedR
       reply.code(401).send({ error: "unauthorized", message: "Authentication required" });
       return;
     }
+    // Acting for this user uses their own token; the service token is not allowed to.
+    const userAuth = req.headers.authorization as string;
 
     const body = parseRequestBody(req.body);
     const { postUri, targetProtocol = "all" } = body;
@@ -1428,7 +1454,7 @@ export function registerPublicFeedRoutes(app: FastifyInstance, deps: PublicFeedR
           const res = await fetch(`${activityPodsUrl}/api/internal/social/outbox`, {
             method: "POST",
             headers: {
-              "Authorization": `Bearer ${activityPodsToken}`,
+              "Authorization": userAuth,
               "Content-Type": "application/json"
             },
             body: JSON.stringify({
@@ -1463,7 +1489,7 @@ export function registerPublicFeedRoutes(app: FastifyInstance, deps: PublicFeedR
             const res = await fetch(`${activityPodsUrl}/api/internal/social/atproto-record`, {
               method: "POST",
               headers: {
-                "Authorization": `Bearer ${activityPodsToken}`,
+                "Authorization": userAuth,
                 "Content-Type": "application/json"
               },
               body: JSON.stringify({
@@ -1507,6 +1533,8 @@ export function registerPublicFeedRoutes(app: FastifyInstance, deps: PublicFeedR
       reply.code(401).send({ error: "unauthorized", message: "Authentication required" });
       return;
     }
+    // Acting for this user uses their own token; the service token is not allowed to.
+    const userAuth = req.headers.authorization as string;
 
     const body = parseRequestBody(req.body);
     const { postUri, targetProtocol = "all" } = body;
@@ -1540,7 +1568,7 @@ export function registerPublicFeedRoutes(app: FastifyInstance, deps: PublicFeedR
         await fetch(`${activityPodsUrl}/api/internal/social/outbox`, {
           method: "POST",
           headers: {
-            "Authorization": `Bearer ${activityPodsToken}`,
+            "Authorization": userAuth,
             "Content-Type": "application/json"
           },
           body: JSON.stringify({ actorUri, activity: undoActivity })
@@ -1561,6 +1589,8 @@ export function registerPublicFeedRoutes(app: FastifyInstance, deps: PublicFeedR
       reply.code(401).send({ error: "unauthorized", message: "Authentication required" });
       return;
     }
+    // Acting for this user uses their own token; the service token is not allowed to.
+    const userAuth = req.headers.authorization as string;
 
     const body = parseRequestBody(req.body);
     const { parentUri, text, targetProtocol = "all" } = body;
@@ -1676,7 +1706,7 @@ export function registerPublicFeedRoutes(app: FastifyInstance, deps: PublicFeedR
           const res = await fetch(`${activityPodsUrl}/api/internal/social/outbox`, {
             method: "POST",
             headers: {
-              "Authorization": `Bearer ${activityPodsToken}`,
+              "Authorization": userAuth,
               "Content-Type": "application/json"
             },
             body: JSON.stringify({
@@ -1726,7 +1756,7 @@ export function registerPublicFeedRoutes(app: FastifyInstance, deps: PublicFeedR
           const res = await fetch(`${activityPodsUrl}/api/internal/social/atproto-post`, {
             method: "POST",
             headers: {
-              "Authorization": `Bearer ${activityPodsToken}`,
+              "Authorization": userAuth,
               "Content-Type": "application/json"
             },
             body: JSON.stringify({

@@ -2,6 +2,11 @@ import { pool } from "../db/postgres.js";
 import { activityPodsConfig } from "../config/v6-config.js";
 import { logger } from "../utils/logger.js";
 
+const MAX_SYNC_ATTEMPTS = 5;
+
+/** A refusal that retrying cannot change: no permit, or one ActivityPods rejects. */
+class SyncRefusedError extends Error {}
+
 export class PostSyncWorker {
   private timer: NodeJS.Timeout | null = null;
   private isRunning: boolean = false;
@@ -90,9 +95,9 @@ export class PostSyncWorker {
     try {
       // Find up to 10 unsynced posts, skipping poisoned records (sync_attempts >= 5)
       const { rows } = await pool.query(
-        `SELECT id, actor_uri, content, post_type, name, summary, hashtags, attachments, target_protocol, sync_attempts
+        `SELECT id, actor_uri, content, post_type, name, summary, hashtags, attachments, target_protocol, sync_attempts, delivery_grant
          FROM local_cache_posts
-         WHERE synced_to_fuseki = FALSE AND sync_attempts < 5
+         WHERE synced_to_fuseki = FALSE AND sync_attempts < ${MAX_SYNC_ATTEMPTS}
          ORDER BY created_at ASC
          LIMIT 10`
       );
@@ -139,7 +144,6 @@ export class PostSyncWorker {
     }
 
     const activityPodsUrl = activityPodsConfig.url.replace(/\/$/, "");
-    const activityPodsToken = activityPodsConfig.token;
     const webId = row.actor_uri;
 
     const username = webId.split("/").pop() || "user";
@@ -184,7 +188,7 @@ export class PostSyncWorker {
       const response = await fetch(`${activityPodsUrl}/api/internal/social/outbox`, {
         method: "POST",
         headers: {
-          "Authorization": `Bearer ${activityPodsToken}`,
+          "Authorization": `Bearer ${this.requireGrant(row)}`,
           "Content-Type": "application/json",
         },
         body: JSON.stringify({ actorUri: webId, activity, targetProtocol: row.target_protocol }),
@@ -195,7 +199,7 @@ export class PostSyncWorker {
         if (response.status === 400 && text.includes("already exist")) {
           logger.info(`[PostSyncWorker] Resource ${row.id} already exists in ActivityPods, marking synced`, { postId: row.id });
         } else {
-          throw new Error(`HTTP ${response.status}: ${text}`);
+          throw this.syncError(response.status, text);
         }
       }
 
@@ -204,6 +208,7 @@ export class PostSyncWorker {
         `UPDATE local_cache_posts
          SET synced_to_fuseki = TRUE,
              updated_at = NOW(),
+             delivery_grant = NULL,
              error_message = NULL
          WHERE id = $1`,
         [row.id]
@@ -223,15 +228,7 @@ export class PostSyncWorker {
       });
 
       // Update sync attempts counter and save error message
-      await pool.query(
-        `UPDATE local_cache_posts
-         SET sync_attempts = sync_attempts + 1,
-             last_attempt_at = NOW(),
-             error_message = $1,
-             updated_at = NOW()
-         WHERE id = $2`,
-        [errorMsg, row.id]
-      );
+      await this.recordFailure(row.id, err, errorMsg);
     }
   }
 
@@ -242,7 +239,6 @@ export class PostSyncWorker {
    */
   private async syncAtprotoOnlyPost(row: any): Promise<void> {
     const activityPodsUrl = activityPodsConfig.url.replace(/\/$/, "");
-    const activityPodsToken = activityPodsConfig.token;
     const webId = row.actor_uri;
     const username = webId.split("/").pop() || "user";
     // Same URI shape /at/create-post returns regardless of target
@@ -264,7 +260,7 @@ export class PostSyncWorker {
       const response = await fetch(`${activityPodsUrl}/api/internal/social/atproto-post`, {
         method: "POST",
         headers: {
-          "Authorization": `Bearer ${activityPodsToken}`,
+          "Authorization": `Bearer ${this.requireGrant(row)}`,
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
@@ -278,13 +274,14 @@ export class PostSyncWorker {
 
       if (!response.ok) {
         const text = await response.text().catch(() => "");
-        throw new Error(`HTTP ${response.status}: ${text}`);
+        throw this.syncError(response.status, text);
       }
 
       await pool.query(
         `UPDATE local_cache_posts
          SET synced_to_fuseki = TRUE,
              updated_at = NOW(),
+             delivery_grant = NULL,
              error_message = NULL
          WHERE id = $1`,
         [row.id]
@@ -302,15 +299,33 @@ export class PostSyncWorker {
         error: errorMsg,
       });
 
-      await pool.query(
-        `UPDATE local_cache_posts
-         SET sync_attempts = sync_attempts + 1,
-             last_attempt_at = NOW(),
-             error_message = $1,
-             updated_at = NOW()
-         WHERE id = $2`,
-        [errorMsg, row.id]
-      );
+      await this.recordFailure(row.id, err, errorMsg);
     }
+  }
+
+  private requireGrant(row: any): string {
+    if (!row.delivery_grant) {
+      throw new SyncRefusedError("No delivery grant for this post (queued before grants existed)");
+    }
+    return row.delivery_grant;
+  }
+
+  private syncError(status: number, body: string): Error {
+    const message = `HTTP ${status}: ${body}`;
+    return status === 401 || status === 403 ? new SyncRefusedError(message) : new Error(message);
+  }
+
+  private async recordFailure(postId: string, error: unknown, message: string): Promise<void> {
+    // A refused post goes straight to the attempt limit instead of being retried.
+    const attempts = error instanceof SyncRefusedError ? String(MAX_SYNC_ATTEMPTS) : "sync_attempts + 1";
+    await pool.query(
+      `UPDATE local_cache_posts
+       SET sync_attempts = ${attempts},
+           last_attempt_at = NOW(),
+           error_message = $1,
+           updated_at = NOW()
+       WHERE id = $2`,
+      [message, postId]
+    );
   }
 }

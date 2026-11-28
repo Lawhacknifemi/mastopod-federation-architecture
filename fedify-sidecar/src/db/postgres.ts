@@ -38,6 +38,8 @@ export async function bootstrapDb(): Promise<void> {
 
     ALTER TABLE local_cache_posts ADD COLUMN IF NOT EXISTS target_protocol VARCHAR(32) DEFAULT 'all';
     ALTER TABLE local_cache_posts ADD COLUMN IF NOT EXISTS in_reply_to TEXT;
+    -- Single-post permit PostSyncWorker publishes with (cleared once synced).
+    ALTER TABLE local_cache_posts ADD COLUMN IF NOT EXISTS delivery_grant TEXT;
 
     CREATE INDEX IF NOT EXISTS idx_unsynced_posts
     ON local_cache_posts(synced_to_fuseki)

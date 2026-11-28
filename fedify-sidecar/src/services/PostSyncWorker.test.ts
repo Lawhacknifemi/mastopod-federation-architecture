@@ -47,6 +47,7 @@ describe("PostSyncWorker", () => {
       hashtags: ["tag1"],
       attachments: [{ url: "https://example.com/img.jpg", type: "Image" }],
       sync_attempts: 0,
+      delivery_grant: "dg1.payload.signature",
     };
 
     vi.mocked(pool.query).mockResolvedValueOnce({
@@ -72,7 +73,7 @@ describe("PostSyncWorker", () => {
 
     // Verify DB select query was called
     expect(pool.query).toHaveBeenCalledWith(
-      expect.stringContaining("SELECT id, actor_uri, content, post_type, name, summary, hashtags, attachments, sync_attempts"),
+      expect.stringContaining("sync_attempts, delivery_grant"),
     );
 
     // Verify fetch was called with the correct Create activity payload
@@ -90,6 +91,8 @@ describe("PostSyncWorker", () => {
     
     expect(fetchUrl).toContain("/api/internal/social/outbox");
     expect(fetchInit?.method).toBe("POST");
+    // The worker presents the single-post grant, never the service token.
+    expect((fetchInit?.headers as Record<string, string>)["Authorization"]).toBe("Bearer dg1.payload.signature");
     
     const body = JSON.parse(fetchInit?.body as string);
     expect(body.actorUri).toBe("https://pod.example/alice");
@@ -127,6 +130,7 @@ describe("PostSyncWorker", () => {
       hashtags: [],
       attachments: [],
       sync_attempts: 1,
+      delivery_grant: "dg1.payload.signature",
     };
 
     vi.mocked(pool.query).mockResolvedValueOnce({
@@ -155,6 +159,36 @@ describe("PostSyncWorker", () => {
     expect(pool.query).toHaveBeenLastCalledWith(
       expect.stringContaining("sync_attempts = sync_attempts + 1"),
       ["HTTP 500: Internal Server Error", mockPost.id]
+    );
+  });
+
+  const unsynced = (extra: Record<string, unknown>) => ({
+    rows: [{ id: "abc-123", actor_uri: "https://pod.example/alice", content: "Hi", post_type: "note", sync_attempts: 0, ...extra }],
+  });
+
+  it.each(["all", "atproto"])("never publishes a %s post that has no grant, and stops retrying it", async (target_protocol) => {
+    vi.mocked(pool.query).mockResolvedValueOnce(unsynced({ target_protocol }) as any);
+    const worker = new PostSyncWorker(1000);
+    (worker as any).isRunning = true;
+    await (worker as any).tick();
+
+    expect(mockFetch).not.toHaveBeenCalled();
+    expect(pool.query).toHaveBeenLastCalledWith(
+      expect.stringContaining("sync_attempts = 5"),
+      [expect.stringContaining("No delivery grant"), "abc-123"]
+    );
+  });
+
+  it("stops retrying when ActivityPods refuses the grant", async () => {
+    vi.mocked(pool.query).mockResolvedValueOnce(unsynced({ delivery_grant: "dg1.old.sig" }) as any);
+    mockFetch.mockResolvedValueOnce({ ok: false, status: 401, text: async () => "Unauthorized" });
+    const worker = new PostSyncWorker(1000);
+    (worker as any).isRunning = true;
+    await (worker as any).tick();
+
+    expect(pool.query).toHaveBeenLastCalledWith(
+      expect.stringContaining("sync_attempts = 5"),
+      ["HTTP 401: Unauthorized", "abc-123"]
     );
   });
 });
