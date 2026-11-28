@@ -391,27 +391,25 @@ async function getAuthedWebId(req: FastifyRequest): Promise<string | undefined> 
   return intro.active ? intro.webId : undefined;
 }
 
-/** userAuth is the caller's own Authorization header: reading their outbox is done as them. */
+/**
+ * The user's newest Announce of a post, if any. userAuth is the caller's own Authorization header:
+ * their outbox is read as them. ActivityPods does the matching, so age doesn't matter.
+ */
 async function findRepostUri(webId: string, subjectUri: string, userAuth: string): Promise<string | undefined> {
   const activityPodsUrl = (process.env["ACTIVITYPODS_URL"] || "http://activitypods:3000").replace(/\/$/, "");
+  const query = new URLSearchParams({ actorUri: webId, type: "Announce", object: subjectUri, pageSize: "1" });
 
   try {
-    const response = await fetch(
-      `${activityPodsUrl}/api/internal/social/outbox?actorUri=${encodeURIComponent(webId)}&page=1&pageSize=100`,
-      {
-        headers: {
-          "Authorization": userAuth
-        }
-      }
-    );
-    if (!response.ok) return undefined;
-    const data = await response.json() as any;
-    const items = data.items || [];
-    for (const item of items) {
-      if (item.type === "Announce" && (item.object === subjectUri || (typeof item.object === "object" && item.object?.id === subjectUri))) {
-        return item.id || item["@id"];
-      }
+    const response = await fetch(`${activityPodsUrl}/api/internal/social/outbox?${query}`, {
+      headers: { "Authorization": userAuth },
+    });
+    if (!response.ok) {
+      console.warn(`Repost lookup returned ${response.status}`);
+      return undefined;
     }
+    const data = await response.json() as any;
+    const announce = data.items?.[0];
+    return announce?.id || announce?.["@id"];
   } catch (e) {
     console.error("Failed to lookup outbox for repost removal:", e);
   }
@@ -1071,18 +1069,18 @@ export function registerPublicFeedRoutes(app: FastifyInstance, deps: PublicFeedR
     // Durable repost state (see post_engagements in db/postgres.ts)
     await setEngagement(webId, subjectUri, "repost", false);
 
-    let repostUri = body.repostUri;
-    if (!repostUri) {
-      repostUri = await findRepostUri(webId, subjectUri, userAuth);
-    }
+    // What ActivityPods actually holds wins over the URI the client remembers, which can be a
+    // placeholder from a repost that never reached the outbox.
+    const repostUri = (await findRepostUri(webId, subjectUri, userAuth)) ?? body.repostUri;
+    // Whether the ActivityPub repost was actually withdrawn.
+    let apUndone = false;
 
     try {
       const activityPodsUrl = (process.env["ACTIVITYPODS_URL"] || "http://activitypods:3000").replace(/\/$/, "");
-      const activityPodsToken = process.env["ACTIVITYPODS_TOKEN"] || "";
 
       if (repostUri) {
         // Post Undo to outbox via internal-social-api
-        await fetch(`${activityPodsUrl}/api/internal/social/outbox`, {
+        const response = await fetch(`${activityPodsUrl}/api/internal/social/outbox`, {
           method: "POST",
           headers: {
             "Authorization": userAuth,
@@ -1094,25 +1092,27 @@ export function registerPublicFeedRoutes(app: FastifyInstance, deps: PublicFeedR
               "@context": "https://www.w3.org/ns/activitystreams",
               "type": "Undo",
               "actor": webId,
-              "object": repostUri
+              "object": repostUri,
+              // Addressed like the Announce it withdraws.
+              "to": ["https://www.w3.org/ns/activitystreams#Public"]
             }
           })
         });
+        apUndone = response.ok;
+        if (!response.ok) {
+          console.warn(`Undo repost failed: ${response.status} ${await response.text().catch(() => "")}`);
+        }
       }
-
-      reply.send({
-        ok: true,
-        subjectUri,
-        reposted: false
-      });
     } catch (err) {
       console.error("Undo repost non-fatal outbox dispatch warning:", err);
-      reply.send({
-        ok: true,
-        subjectUri,
-        reposted: false
-      });
     }
+
+    reply.send({
+      ok: true,
+      subjectUri,
+      reposted: false,
+      apUndone
+    });
   });
 
   // POST /at/moderation/author - Block/mute author (stub)
