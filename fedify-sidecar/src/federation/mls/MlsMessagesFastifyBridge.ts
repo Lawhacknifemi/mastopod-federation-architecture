@@ -239,6 +239,7 @@ export function registerMlsMessagesRoutes(
         rawBodyStr,
         userAgent,
         timeoutMs,
+        opts.domain,
       );
       if (!sigResult.ok) {
         reply.status(sigResult.status).send({ error: sigResult.error });

@@ -15,7 +15,9 @@
  */
 
 import { request } from "undici";
-import { createVerify, createHash, randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { checkSignedRequest, confirmKeyOwner, signatureMatches } from "../federation/http-signature-policy.js";
+import { fetchRemoteDocument } from "../utils/safe-remote-fetch.js";
 import {
   RedisStreamsQueue,
   InboundEnvelope,
@@ -1868,23 +1870,18 @@ export class InboundWorker {
    */
   protected async verifySignature(envelope: InboundEnvelope): Promise<VerificationResult> {
     try {
-      const signatureHeader = envelope.headers["signature"];
-      if (!signatureHeader) {
-        return { valid: false, error: "Missing Signature header" };
+      const check = checkSignedRequest({
+        method: envelope.method,
+        path: envelope.path,
+        headers: envelope.headers,
+        body: envelope.body,
+        receivedAt: envelope.receivedAt,
+        acceptedHosts: [this.config.domain, process.env["DOMAIN"]],
+      });
+      if (!check.ok) {
+        return { valid: false, error: check.error };
       }
-
-      // Parse signature header
-      const sigParams = this.parseSignatureHeader(signatureHeader);
-      const keyId = sigParams["keyId"];
-      const signature = sigParams["signature"];
-      const signedHeaders = sigParams["headers"];
-      if (
-        typeof keyId !== "string" ||
-        typeof signature !== "string" ||
-        typeof signedHeaders !== "string"
-      ) {
-        return { valid: false, error: "Invalid Signature header format" };
-      }
+      const { keyId, signature, signingString } = check;
 
       // Fetch an actor or key document to get the public key and actor owner.
       const verificationDocument = await this.fetchActorDocument(keyId);
@@ -1897,24 +1894,7 @@ export class InboundWorker {
         return { valid: false, error: "Actor has no public key" };
       }
 
-      // Verify digest if present
-      const digestHeader = envelope.headers["digest"];
-      if (digestHeader) {
-        const expectedDigest = `SHA-256=${createHash("sha256").update(envelope.body).digest("base64")}`;
-        if (digestHeader !== expectedDigest) {
-          return { valid: false, error: "Digest mismatch" };
-        }
-      }
-
-      // Build signing string
-      const signingString = this.buildSigningString(envelope, signedHeaders.split(" "));
-
-      // Verify signature
-      const verifier = createVerify("RSA-SHA256");
-      verifier.update(signingString);
-      const isValid = verifier.verify(publicKeyPem, signature, "base64");
-
-      if (!isValid) {
+      if (!signatureMatches(publicKeyPem, signingString, signature)) {
         return { valid: false, error: "Signature verification failed" };
       }
 
@@ -1923,54 +1903,23 @@ export class InboundWorker {
         return { valid: false, error: "Could not resolve actor owner for keyId" };
       }
 
+      // The document only claims an owner; the owner has to claim the key.
+      const confirmed = await confirmKeyOwner({
+        keyId,
+        keyDocument: verificationDocument,
+        publicKeyPem,
+        owner: actorUri,
+        fetchDocument: (url) => this.fetchActorDocument(url),
+      });
+      if (!confirmed) {
+        return { valid: false, error: "The signing key does not belong to the actor it names" };
+      }
+
       return { valid: true, actorUri };
 
     } catch (err: any) {
       return { valid: false, error: `Verification error: ${err.message}` };
     }
-  }
-
-  /**
-   * Parse HTTP Signature header
-   */
-  private parseSignatureHeader(header: string): Record<string, string> {
-    const params: Record<string, string> = {};
-    const regex = /(\w+)="([^"]+)"/g;
-    let match;
-    while ((match = regex.exec(header)) !== null) {
-      const key = match[1];
-      const value = match[2];
-      if (key !== undefined && value !== undefined) {
-        params[key] = value;
-      }
-    }
-    return params;
-  }
-
-  /**
-   * Build signing string for verification
-   */
-  private buildSigningString(envelope: InboundEnvelope, signedHeaders: string[]): string {
-    const lines: string[] = [];
-    
-    for (const header of signedHeaders) {
-      const h = header.toLowerCase();
-      if (h === "(request-target)") {
-        lines.push(`(request-target): ${envelope.method.toLowerCase()} ${envelope.path}`);
-      } else if (h === "host") {
-        lines.push(`host: ${envelope.headers["host"]}`);
-      } else if (h === "date") {
-        lines.push(`date: ${envelope.headers["date"]}`);
-      } else if (h === "digest") {
-        lines.push(`digest: ${envelope.headers["digest"]}`);
-      } else if (h === "content-type") {
-        lines.push(`content-type: ${envelope.headers["content-type"]}`);
-      } else if (envelope.headers[h]) {
-        lines.push(`${h}: ${envelope.headers[h]}`);
-      }
-    }
-    
-    return lines.join("\n");
   }
 
   /**
@@ -1989,22 +1938,18 @@ export class InboundWorker {
     }
 
     try {
-      const response = await request(fetchUrl, {
-        method: "GET",
-        headers: {
-          "accept": "application/activity+json, application/ld+json",
-          "user-agent": this.config.userAgent,
-        },
-        bodyTimeout: this.config.requestTimeoutMs,
-        headersTimeout: this.config.requestTimeoutMs,
+      // The URL was chosen by whoever sent the request: public HTTPS addresses only.
+      const fetched = await fetchRemoteDocument(fetchUrl, {
+        userAgent: this.config.userAgent,
+        timeoutMs: this.config.requestTimeoutMs,
       });
 
-      if (response.statusCode !== 200) {
-        logger.warn("Failed to fetch verification document", { fetchUrl, statusCode: response.statusCode });
+      if (!fetched.document) {
+        logger.warn("Failed to fetch verification document", { fetchUrl, reason: fetched.reason });
         return null;
       }
 
-      const doc = await response.body.json() as any;
+      const doc = fetched.document as any;
 
       // Cache the document
       await this.queue.cacheActorDoc(fetchUrl, doc, Math.ceil((this.config.actorCacheTtlMs ?? 3_600_000) / 1000));
