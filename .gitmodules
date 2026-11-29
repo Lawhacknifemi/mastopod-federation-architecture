@@ -1,3 +1,7 @@
 [submodule "memory"]
 	path = memory
 	url = https://github.com/AmoreTechLllc/memory
+[submodule "activitpod-aptoroto"]
+	path = activitpod-aptoroto
+	url = https://github.com/Lawhacknifemi/activitypods-demo-bridge
+	branch = main
