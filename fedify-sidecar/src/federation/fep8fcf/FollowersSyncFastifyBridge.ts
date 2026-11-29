@@ -18,11 +18,11 @@
  * Spec: https://codeberg.org/fediverse/fep/src/branch/main/fep/8fcf/fep-8fcf.md
  */
 
-import { createVerify, createHash } from "node:crypto";
-import { request } from "undici";
 import type { FastifyInstance, FastifyRequest, FastifyReply } from "fastify";
 import type { FollowersSyncService } from "./FollowersSyncService.js";
 import { logger } from "../../utils/logger.js";
+import { fetchRemoteDocument } from "../../utils/safe-remote-fetch.js";
+import { checkSignedRequest, signatureMatches } from "../http-signature-policy.js";
 
 // ============================================================================
 // Identifier validation (mirrors inbound-worker.ts)
@@ -32,20 +32,8 @@ import { logger } from "../../utils/logger.js";
 const IDENTIFIER_PATTERN = /^[a-zA-Z0-9._-]{1,128}$/;
 
 // ============================================================================
-// HTTP-Signature parsing (minimal — only what we need to verify + extract keyId)
+// Requesting instance
 // ============================================================================
-
-function parseSignatureHeader(raw: string): Record<string, string> {
-  const params: Record<string, string> = {};
-  const re = /(\w+)="([^"]*)"/g;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(raw)) !== null) {
-    if (m[1] !== undefined && m[2] !== undefined) {
-      params[m[1]] = m[2];
-    }
-  }
-  return params;
-}
 
 function extractDomainFromKeyId(keyId: string): string | null {
   try {
@@ -56,35 +44,8 @@ function extractDomainFromKeyId(keyId: string): string | null {
 }
 
 // ============================================================================
-// Signature verification helpers (mirrors inbound-worker.ts approach)
+// Public key (signature rules: ../http-signature-policy.ts)
 // ============================================================================
-
-async function fetchActorDocumentForKey(
-  keyId: string,
-  userAgent: string,
-  timeoutMs: number,
-): Promise<Record<string, unknown> | null> {
-  const fetchUrl = keyId.includes("#") ? keyId.split("#")[0]! : keyId;
-  try {
-    const resp = await request(fetchUrl, {
-      method: "GET",
-      headers: {
-        accept: "application/activity+json, application/ld+json",
-        "user-agent": userAgent,
-      },
-      bodyTimeout: timeoutMs,
-      headersTimeout: timeoutMs,
-      maxRedirections: 3,
-    });
-    if (resp.statusCode < 200 || resp.statusCode >= 300) {
-      await resp.body.text();
-      return null;
-    }
-    return await resp.body.json() as Record<string, unknown>;
-  } catch {
-    return null;
-  }
-}
 
 function extractPublicKeyPem(doc: Record<string, unknown>): string | null {
   // Key document (keyId pointed directly at a key object)
@@ -96,27 +57,6 @@ function extractPublicKeyPem(doc: Record<string, unknown>): string | null {
   // Actor document with embedded publicKey
   if (typeof doc["publicKeyPem"] === "string") return doc["publicKeyPem"];
   return null;
-}
-
-function buildSigningString(
-  method: string,
-  path: string,
-  headers: Record<string, string | string[] | undefined>,
-  signedHeaderNames: string[],
-): string {
-  const lines: string[] = [];
-  for (const name of signedHeaderNames) {
-    const lower = name.toLowerCase();
-    if (lower === "(request-target)") {
-      lines.push(`(request-target): ${method.toLowerCase()} ${path}`);
-    } else {
-      const val = headers[lower];
-      if (val !== undefined) {
-        lines.push(`${lower}: ${Array.isArray(val) ? val[0] : val}`);
-      }
-    }
-  }
-  return lines.join("\n");
 }
 
 // ============================================================================
@@ -154,73 +94,34 @@ export function registerFollowersSyncRoutes(
         return;
       }
 
-      // --- Require a Signature header ---
-      const rawSignature = req.headers["signature"];
-      if (typeof rawSignature !== "string" || rawSignature.length === 0) {
-        reply.status(401).send({ error: "HTTP Signature required" });
+      // --- The signature must cover this request, for this host, recently ---
+      const check = checkSignedRequest({
+        method: "GET",
+        path: req.url,
+        headers: req.headers,
+        acceptedHosts: [opts.domain],
+      });
+      if (!check.ok) {
+        reply.status(401).send({ error: check.error });
         return;
       }
+      const { keyId, signature, signingString } = check;
 
-      // --- Parse the Signature header to extract keyId ---
-      const sigParams = parseSignatureHeader(rawSignature);
-      const keyId = sigParams["keyId"];
-      const signatureB64 = sigParams["signature"];
-      const signedHeadersRaw = sigParams["headers"];
-
-      if (
-        typeof keyId !== "string" || keyId.length === 0 ||
-        typeof signatureB64 !== "string" ||
-        typeof signedHeadersRaw !== "string"
-      ) {
-        reply.status(401).send({ error: "Malformed HTTP Signature" });
-        return;
-      }
-
-      // --- Fetch the actor/key document to get the public key ---
-      const actorDoc = await fetchActorDocumentForKey(keyId, userAgent, timeoutMs);
-      if (!actorDoc) {
+      // --- Fetch the actor/key document (a URL the caller chose: fetched safely) ---
+      const fetched = await fetchRemoteDocument(keyId.split("#")[0]!, { userAgent, timeoutMs }).catch(() => null);
+      if (!fetched?.document) {
         reply.status(401).send({ error: "Could not fetch signing key document" });
         return;
       }
 
-      const publicKeyPem = extractPublicKeyPem(actorDoc);
+      const publicKeyPem = extractPublicKeyPem(fetched.document);
       if (!publicKeyPem) {
         reply.status(401).send({ error: "No public key in key document" });
         return;
       }
 
-      // --- Verify Digest header if present ---
-      const digestHeader = req.headers["digest"];
-      if (typeof digestHeader === "string") {
-        // GET requests have no body, so a Digest header would be unusual, but
-        // validate it anyway if present.
-        const expectedDigest = `SHA-256=${createHash("sha256").update("").digest("base64")}`;
-        if (digestHeader !== expectedDigest) {
-          reply.status(401).send({ error: "Digest mismatch" });
-          return;
-        }
-      }
-
-      // --- Build the signing string and verify ---
-      const path = req.url;
-      const rawHeaders = req.headers as Record<string, string | string[] | undefined>;
-      const signingString = buildSigningString(
-        "GET",
-        path,
-        rawHeaders,
-        signedHeadersRaw.split(" "),
-      );
-
-      try {
-        const verifier = createVerify("RSA-SHA256");
-        verifier.update(signingString);
-        const isValid = verifier.verify(publicKeyPem, signatureB64, "base64");
-        if (!isValid) {
-          reply.status(401).send({ error: "Signature verification failed" });
-          return;
-        }
-      } catch {
-        reply.status(401).send({ error: "Signature verification error" });
+      if (!signatureMatches(publicKeyPem, signingString, signature)) {
+        reply.status(401).send({ error: "Signature verification failed" });
         return;
       }
 

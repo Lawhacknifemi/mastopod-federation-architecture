@@ -32,9 +32,10 @@ function createSignatureHeader(input: {
   keyId: string;
   privateKey: KeyObject;
 }): string {
-  const signedHeaders = "(request-target) date";
+  const signedHeaders = "(request-target) host date";
   const signingString =
     `(request-target): ${input.method.toLowerCase()} ${input.path}\n` +
+    `host: fed.example.com\n` +
     `date: ${input.date}`;
   const signature = createSign("RSA-SHA256")
     .update(signingString)
@@ -83,7 +84,7 @@ describe("MutedCollectionFastifyBridge", () => {
   it("serves the muted collection with owner-only signature auth", async () => {
     const actorUri = "https://fed.example.com/users/alice";
     const keyId = `${actorUri}#main-key`;
-    const date = "Sun, 19 Apr 2026 15:10:00 GMT";
+    const date = new Date().toUTCString();
     const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
     const app = Fastify({ logger: false });
 
@@ -136,6 +137,7 @@ describe("MutedCollectionFastifyBridge", () => {
       method: "GET",
       url: "/users/alice/muted",
       headers: {
+        host: "fed.example.com",
         date,
         signature: createSignatureHeader({
           method: "GET",

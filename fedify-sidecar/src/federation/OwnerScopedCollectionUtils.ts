@@ -1,7 +1,8 @@
-import { createHash, createVerify } from "node:crypto";
 import type { FastifyRequest } from "fastify";
 import { request } from "undici";
 import { logger } from "../utils/logger.js";
+import { fetchRemoteDocument } from "../utils/safe-remote-fetch.js";
+import { checkSignedRequest, signatureMatches } from "./http-signature-policy.js";
 
 const INTERNAL_RETRYABLE_STATUS_CODES = new Set([408, 429, 502, 503, 504]);
 const INTERNAL_MAX_ATTEMPTS = 3;
@@ -9,18 +10,6 @@ const INTERNAL_BASE_DELAY_MS = 100;
 const INTERNAL_MAX_DELAY_MS = 750;
 
 export const IDENTIFIER_PATTERN = /^[a-zA-Z0-9._-]{1,128}$/;
-
-function parseSignatureHeader(raw: string): Record<string, string> {
-  const params: Record<string, string> = {};
-  const re = /(\w+)="([^"]*)"/g;
-  let match: RegExpExecArray | null;
-  while ((match = re.exec(raw)) !== null) {
-    if (match[1] !== undefined && match[2] !== undefined) {
-      params[match[1]] = match[2];
-    }
-  }
-  return params;
-}
 
 async function fetchActorDocumentForKey(
   keyId: string,
@@ -60,28 +49,6 @@ function extractPublicKeyPem(doc: Record<string, unknown>): string | null {
   return typeof doc["publicKeyPem"] === "string" ? doc["publicKeyPem"] : null;
 }
 
-function buildSigningString(
-  method: string,
-  path: string,
-  headers: Record<string, string | string[] | undefined>,
-  signedHeaderNames: string[],
-): string {
-  const lines: string[] = [];
-  for (const name of signedHeaderNames) {
-    const lower = name.toLowerCase();
-    if (lower === "(request-target)") {
-      lines.push(`(request-target): ${method.toLowerCase()} ${path}`);
-      continue;
-    }
-
-    const value = headers[lower];
-    if (value !== undefined) {
-      lines.push(`${lower}: ${Array.isArray(value) ? value[0] : value}`);
-    }
-  }
-  return lines.join("\n");
-}
-
 function wait(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
@@ -102,23 +69,17 @@ export async function verifyOwnerHttpSignature(
   timeoutMs: number,
   rawBody?: string | Buffer,
 ): Promise<{ status: number; error: string } | null> {
-  const rawSignature = req.headers["signature"];
-  if (typeof rawSignature !== "string" || rawSignature.length === 0) {
-    return { status: 401, error: "HTTP Signature required" };
+  const check = checkSignedRequest({
+    method: req.method,
+    path: req.url,
+    headers: req.headers,
+    body: rawBody,
+    acceptedHosts: [domain],
+  });
+  if (!check.ok) {
+    return { status: 401, error: check.error };
   }
-
-  const sigParams = parseSignatureHeader(rawSignature);
-  const keyId = sigParams["keyId"];
-  const signatureB64 = sigParams["signature"];
-  const signedHeadersRaw = sigParams["headers"];
-
-  if (
-    typeof keyId !== "string" || keyId.length === 0 ||
-    typeof signatureB64 !== "string" ||
-    typeof signedHeadersRaw !== "string"
-  ) {
-    return { status: 401, error: "Malformed HTTP Signature" };
-  }
+  const { keyId, signature, signingString } = check;
 
   const expectedActorUri = `https://${domain}/users/${encodeURIComponent(identifier)}`;
   const keyIdBase = keyId.includes("#") ? keyId.split("#")[0]! : keyId;
@@ -136,29 +97,8 @@ export async function verifyOwnerHttpSignature(
     return { status: 401, error: "No public key in key document" };
   }
 
-  const digestHeader = req.headers["digest"];
-  if (typeof digestHeader === "string") {
-    const bodyBytes = rawBody
-      ? (Buffer.isBuffer(rawBody) ? rawBody : Buffer.from(rawBody, "utf8"))
-      : Buffer.alloc(0);
-    const expectedDigest = `SHA-256=${createHash("sha256").update(bodyBytes).digest("base64")}`;
-    if (digestHeader !== expectedDigest) {
-      return { status: 401, error: "Digest mismatch" };
-    }
-  }
-
-  const rawHeaders = req.headers as Record<string, string | string[] | undefined>;
-  const signingString = buildSigningString(req.method, req.url, rawHeaders, signedHeadersRaw.split(" "));
-
-  try {
-    const verifier = createVerify("RSA-SHA256");
-    verifier.update(signingString);
-    const isValid = verifier.verify(publicKeyPem, signatureB64, "base64");
-    if (!isValid) {
-      return { status: 401, error: "Signature verification failed" };
-    }
-  } catch {
-    return { status: 401, error: "Signature verification error" };
+  if (!signatureMatches(publicKeyPem, signingString, signature)) {
+    return { status: 401, error: "Signature verification failed" };
   }
 
   return null;
@@ -174,56 +114,33 @@ export async function verifyAnyActorHttpSignature(
   rawBody: string | Buffer,
   userAgent: string,
   timeoutMs: number,
+  domain: string,
 ): Promise<{ ok: false; status: number; error: string } | { ok: true; senderUri: string }> {
-  const rawSignature = req.headers["signature"];
-  if (typeof rawSignature !== "string" || rawSignature.length === 0) {
-    return { ok: false, status: 401, error: "HTTP Signature required" };
+  const check = checkSignedRequest({
+    method: "POST",
+    path: req.url,
+    headers: req.headers,
+    body: rawBody,
+    acceptedHosts: [domain],
+  });
+  if (!check.ok) {
+    return { ok: false, status: 401, error: check.error };
   }
+  const { keyId, signature, signingString } = check;
 
-  const sigParams = parseSignatureHeader(rawSignature);
-  const keyId = sigParams["keyId"];
-  const signatureB64 = sigParams["signature"];
-  const signedHeadersRaw = sigParams["headers"];
-
-  if (
-    typeof keyId !== "string" || keyId.length === 0 ||
-    typeof signatureB64 !== "string" ||
-    typeof signedHeadersRaw !== "string"
-  ) {
-    return { ok: false, status: 401, error: "Malformed HTTP Signature" };
-  }
-
-  const actorDoc = await fetchActorDocumentForKey(keyId, userAgent, timeoutMs);
-  if (!actorDoc) {
+  const keyUrl = keyId.split("#")[0]!;
+  const fetched = await fetchRemoteDocument(keyUrl, { userAgent, timeoutMs }).catch(() => null);
+  if (!fetched?.document) {
     return { ok: false, status: 401, error: "Could not fetch signing key document" };
   }
 
-  const publicKeyPem = extractPublicKeyPem(actorDoc);
+  const publicKeyPem = extractPublicKeyPem(fetched.document);
   if (!publicKeyPem) {
     return { ok: false, status: 401, error: "No public key in key document" };
   }
 
-  const digestHeader = req.headers["digest"];
-  if (typeof digestHeader === "string") {
-    const bodyBytes = Buffer.isBuffer(rawBody) ? rawBody : Buffer.from(rawBody, "utf8");
-    const expectedDigest = `SHA-256=${createHash("sha256").update(bodyBytes).digest("base64")}`;
-    if (digestHeader !== expectedDigest) {
-      return { ok: false, status: 401, error: "Digest mismatch" };
-    }
-  }
-
-  const rawHeaders = req.headers as Record<string, string | string[] | undefined>;
-  const signingString = buildSigningString("POST", req.url, rawHeaders, signedHeadersRaw.split(" "));
-
-  try {
-    const verifier = createVerify("RSA-SHA256");
-    verifier.update(signingString);
-    const isValid = verifier.verify(publicKeyPem, signatureB64, "base64");
-    if (!isValid) {
-      return { ok: false, status: 401, error: "Signature verification failed" };
-    }
-  } catch {
-    return { ok: false, status: 401, error: "Signature verification error" };
+  if (!signatureMatches(publicKeyPem, signingString, signature)) {
+    return { ok: false, status: 401, error: "Signature verification failed" };
   }
 
   const senderUri = keyId.includes("#") ? keyId.split("#")[0]! : keyId;
