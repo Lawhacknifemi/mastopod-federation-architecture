@@ -206,6 +206,7 @@ import {
   OutboundWebhookValidationError,
   resolveOutboundWebhookBackpressureConfigFromEnv,
 } from "./delivery/outbound-webhook.js";
+import { acceptDeliveryHandoff, isAuthorizedHandoff } from "./delivery/delivery-handoff.js";
 import { registerMrfAdminIntegration } from "./admin/mrf/integration.js";
 import { registerModerationBridgeIntegration } from "./admin/moderation/integration.js";
 import type { ModerationBridgeStore } from "./admin/moderation/types.js";
@@ -2746,6 +2747,38 @@ async function main() {
           error: "Internal server error",
           message: translateLocale(locale, "common.internalServerError"),
         });
+      }
+    });
+
+    // ActivityPods hands over delivery here when its DELIVERY_OWNER is "sidecar".
+    app.post("/webhook/delivery", async (request, reply) => {
+      if (!isAuthorizedHandoff(request.headers["authorization"] as string | undefined, config.sidecarToken)) {
+        reply.status(401).send({ error: "Unauthorized" });
+        return;
+      }
+      // Answering anything but 202 leaves the delivery with ActivityPods, which tries again.
+      if (!queue || !config.enableOutboundWorker || !capabilityGate("ap.federation.egress").allowed) {
+        reply.status(503).send({ error: "Delivery is not available" });
+        return;
+      }
+
+      try {
+        const body: unknown = typeof request.body === "string" ? JSON.parse(request.body) : request.body;
+        const result = await acceptDeliveryHandoff(body, {
+          queue,
+          policy: activityPubOutboundDeliveryPolicy,
+          backpressure: outboundWebhookBackpressureConfig,
+          maxAttempts: parseInt(process.env["OUTBOUND_MAX_ATTEMPTS"] || "10", 10),
+        });
+        if (result.retryAfterSeconds) {
+          reply.header("retry-after", result.retryAfterSeconds.toString());
+        }
+        reply.status(result.status).send(result.body);
+      } catch (error) {
+        logger.error("Delivery handoff failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+        reply.status(500).send({ error: "Internal server error" });
       }
     });
 
