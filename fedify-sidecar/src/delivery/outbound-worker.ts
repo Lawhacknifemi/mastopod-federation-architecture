@@ -147,6 +147,7 @@ export class OutboundWorker {
   private followersSyncService: FollowersSyncService | null;
   private isRunning = false;
   private activeJobs = 0;
+  private readonly inFlight = new Set<string>();
   private telemetryTimer: NodeJS.Timeout | null = null;
 
   constructor(
@@ -279,6 +280,9 @@ export class OutboundWorker {
    * Process a single delivery job
    */
   protected async processJob(messageId: string, job: OutboundJob): Promise<void> {
+    // A delivery slower than the reclaim time is handed to us again while still running.
+    if (this.inFlight.has(messageId)) return;
+    this.inFlight.add(messageId);
     this.activeJobs++;
     const deliveryStartedAt = Date.now();
     
@@ -286,12 +290,12 @@ export class OutboundWorker {
       if (this.config.capabilityGate) {
         const gate = this.config.capabilityGate("ap.federation.egress");
         if (!gate.allowed) {
-          await this.queue.ack("outbound", messageId);
           await this.queue.moveToDlq(
             "outbound",
             job,
             gate.message || `Capability denied: ${gate.reasonCode || "feature_disabled"}`,
           );
+          await this.queue.ack("outbound", messageId);
           logger.warn("Outbound delivery skipped by capability gate", {
             jobId: job.jobId,
             capabilityId: gate.capabilityId,
@@ -303,19 +307,19 @@ export class OutboundWorker {
 
       // Step 1: Check notBeforeMs (delayed job)
       if (job.notBeforeMs > 0 && Date.now() < job.notBeforeMs) {
-        await this.queue.ack("outbound", messageId);
         const remainingDelayMs = Math.max(0, job.notBeforeMs - Date.now());
         await this.deferOrParkJob(job, {
           reason: "not_ready",
           baseDelayMs: Math.max(remainingDelayMs, this.config.notReadyMinDelayMs),
         });
+        await this.queue.ack("outbound", messageId);
         return;
       }
 
       // Step 2: Check idempotency (have we already delivered this?)
-      const isNew = await this.queue.checkIdempotency(job);
+      const isNew = await this.queue.checkIdempotency(job, messageId);
       if (!isNew) {
-        // Already delivered - ack and skip
+        // Already delivered, or another entry is delivering it - ack and skip
         await this.queue.ack("outbound", messageId);
         metrics.deliveryDuplicatesSkipped.inc({ domain: job.targetDomain });
         logger.debug("Duplicate delivery skipped", { jobId: job.jobId, activityId: job.activityId });
@@ -324,8 +328,8 @@ export class OutboundWorker {
 
       // Step 3: Check domain blocklist
       if (await this.queue.isDomainBlocked(job.targetDomain)) {
-        await this.queue.ack("outbound", messageId);
         await this.queue.moveToDlq("outbound", job, "Domain blocked");
+        await this.queue.ack("outbound", messageId);
         logger.info("Delivery to blocked domain skipped", { jobId: job.jobId, domain: job.targetDomain });
         return;
       }
@@ -333,24 +337,24 @@ export class OutboundWorker {
       // Step 4: Check domain rate limit
       if (!await this.queue.checkDomainRateLimit(job.targetDomain)) {
         // Rate limited - requeue with short delay
-        await this.queue.ack("outbound", messageId);
         await this.queue.clearIdempotency(job);  // Clear since we didn't actually send
         await this.deferOrParkJob(job, {
           reason: "domain_rate_limited",
           baseDelayMs: 5000,
         });
+        await this.queue.ack("outbound", messageId);
         return;
       }
 
       // Step 5: Acquire domain concurrency slot
       if (!await this.queue.acquireDomainSlot(job.targetDomain, this.config.maxConcurrentPerDomain)) {
         // At concurrency limit - requeue with short delay
-        await this.queue.ack("outbound", messageId);
         await this.queue.clearIdempotency(job);
         await this.deferOrParkJob(job, {
           reason: "domain_concurrency_limit",
           baseDelayMs: 1000,
         });
+        await this.queue.ack("outbound", messageId);
         return;
       }
 
@@ -360,7 +364,8 @@ export class OutboundWorker {
 
         // Step 7: Handle result
         if (result.success) {
-          // Success - ack and notify integration adapter
+          // Success - record it, ack and notify integration adapter
+          await this.queue.markDelivered(job);
           await this.queue.ack("outbound", messageId);
           metrics.deliverySuccess.inc({ domain: job.targetDomain });
           metrics.deliveriesTotal.inc({ domain: job.targetDomain, type: "outbound", status: "success" });
@@ -382,9 +387,9 @@ export class OutboundWorker {
             statusCode: result.statusCode,
           });
         } else if (result.permanent) {
-          // Permanent failure - ack and DLQ
-          await this.queue.ack("outbound", messageId);
+          // Permanent failure - DLQ and ack
           await this.queue.moveToDlq("outbound", job, result.error || "Permanent failure");
+          await this.queue.ack("outbound", messageId);
           metrics.deliveryDlq.inc({ domain: job.targetDomain });
           metrics.deliveriesTotal.inc({ domain: job.targetDomain, type: "outbound", status: "permanent_failure" });
           metrics.deliveryLatency.observe(
@@ -409,7 +414,6 @@ export class OutboundWorker {
           });
         } else {
           // Transient failure - retry or DLQ
-          await this.queue.ack("outbound", messageId);
           await this.queue.clearIdempotency(job);  // Clear since we didn't successfully deliver
           metrics.deliveriesTotal.inc({ domain: job.targetDomain, type: "outbound", status: "transient_failure" });
           metrics.deliveryLatency.observe(
@@ -421,6 +425,7 @@ export class OutboundWorker {
           if (nextAttempt >= job.maxAttempts) {
             // Max attempts reached - DLQ
             await this.queue.moveToDlq("outbound", { ...job, lastError: result.error }, "Max attempts exceeded");
+            await this.queue.ack("outbound", messageId);
             metrics.deliveryDlq.inc({ domain: job.targetDomain });
             await this.callAdapter("onOutboundPermanentFailure", {
               actorUri: job.actorUri,
@@ -450,6 +455,7 @@ export class OutboundWorker {
               lastError: result.error,
             };
             await this.queue.enqueueOutbound(retryJob);
+            await this.queue.ack("outbound", messageId);
             metrics.deliveryRetries.inc({ domain: job.targetDomain });
             logger.info("Delivery failed, scheduled retry", { 
               jobId: job.jobId, 
@@ -467,18 +473,16 @@ export class OutboundWorker {
     } catch (err: any) {
       const sanitized = sanitizeErrorText(err?.message ?? err);
       logger.error("Error processing outbound job", { jobId: job.jobId, error: sanitized });
-      try {
-        await this.queue.moveToDlq(
-          "outbound",
-          { ...job, lastError: sanitized },
-          `Worker processing error: ${sanitized}`,
-        );
-        metrics.deliveryDlq.inc({ domain: job.targetDomain });
-      } finally {
-        // Ack even if DLQ insertion fails, to prevent infinite poison-message loops.
-        await this.queue.ack("outbound", messageId);
-      }
+      // If the job cannot be parked either, it stays pending and is reclaimed later: not lost.
+      await this.queue.moveToDlq(
+        "outbound",
+        { ...job, lastError: sanitized },
+        `Worker processing error: ${sanitized}`,
+      );
+      await this.queue.ack("outbound", messageId);
+      metrics.deliveryDlq.inc({ domain: job.targetDomain });
     } finally {
+      this.inFlight.delete(messageId);
       this.activeJobs--;
     }
   }
