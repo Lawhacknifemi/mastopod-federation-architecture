@@ -151,7 +151,7 @@ export interface DLQEntry {
 /** How long a job stays known, so a repeated handoff of the same delivery queues nothing. */
 const HANDOFF_MEMORY_SECONDS = 7 * 24 * 60 * 60;
 
-/** XADD a job stored as a JSON object of its stream fields. */
+/** XADD an entry stored as a JSON object of its stream fields. */
 const LUA_ADD_STORED_JOB = `
   local function add(stream, maxLen, stored)
     local fields = {}
@@ -163,7 +163,7 @@ const LUA_ADD_STORED_JOB = `
   end
 `;
 
-/** KEYS: delayed set, stream. ARGV: now, maxLen, limit. Moves due jobs to the stream, atomically. */
+/** KEYS: delayed set, stream. ARGV: now, maxLen, limit. Moves due entries to the stream, atomically. */
 const LUA_PROMOTE_DUE = `${LUA_ADD_STORED_JOB}
   local due = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1], 'LIMIT', 0, ARGV[3])
   for _, stored in ipairs(due) do
@@ -202,7 +202,6 @@ export class RedisStreamsQueue {
   private originReconcileConsumerRedis: RedisClientType;
   private readonly inboundStreamKey: string;
   private readonly outboundStreamKey: string;
-  private readonly outboundDelayedKey: string;
   private readonly outboxIntentStreamKey: string;
   private readonly originReconcileStreamKey: string;
   private readonly inboundDlqStreamKey: string;
@@ -231,7 +230,6 @@ export class RedisStreamsQueue {
 
     this.inboundStreamKey = config.inboundStreamKey ?? "ap:queue:inbound:v1";
     this.outboundStreamKey = config.outboundStreamKey ?? "ap:queue:outbound:v1";
-    this.outboundDelayedKey = `${this.outboundStreamKey}:delayed`;
     this.outboxIntentStreamKey = config.outboxIntentStreamKey ?? "ap:queue:outbox-intent:v1";
     this.originReconcileStreamKey = config.originReconcileStreamKey ?? "ap:queue:origin-reconcile:v1";
     this.inboundDlqStreamKey = config.inboundDlqStreamKey ?? "ap:queue:dlq:inbound:v1";
@@ -316,9 +314,8 @@ export class RedisStreamsQueue {
   async enqueueInbound(envelope: InboundEnvelope): Promise<void> {
     if (!this.isConnected) throw new Error("Queue not connected");
 
-    const messageId = await this.redis.xAdd(
+    const messageId = await this.addWhenDue(
       this.inboundStreamKey,
-      "*",
       {
         envelopeId: envelope.envelopeId,
         method: envelope.method,
@@ -331,7 +328,7 @@ export class RedisStreamsQueue {
         notBeforeMs: envelope.notBeforeMs.toString(),
         verification: envelope.verification ? JSON.stringify(envelope.verification) : "",
       },
-      { TRIM: { strategy: "MAXLEN", strategyModifier: "~", threshold: this.maxStreamLength } }
+      envelope.notBeforeMs,
     );
 
     logger.debug("Enqueued inbound envelope", { envelopeId: envelope.envelopeId, messageId });
@@ -342,6 +339,8 @@ export class RedisStreamsQueue {
 
     while (true) {
       try {
+        await this.promoteDue(this.inboundStreamKey);
+
         // Read pending messages first (crash recovery)
         const pending = await (this.inboundConsumerRedis as any).xAutoClaim(
           this.inboundStreamKey,
@@ -451,7 +450,7 @@ export class RedisStreamsQueue {
 
       // A stream hands out entries at once, so a job that must wait is held in a sorted set instead.
       for (const job of delayed) {
-        multi.zAdd(this.outboundDelayedKey, {
+        multi.zAdd(this.delayedKey(this.outboundStreamKey), {
           score: job.notBeforeMs,
           value: JSON.stringify(this.serializeOutboundJob(job)),
         });
@@ -509,17 +508,9 @@ export class RedisStreamsQueue {
     return { enqueued, duplicates: jobs.length - enqueued };
   }
 
-  /** Move waiting jobs whose time has come into the stream. */
-  async promoteDueOutbound(now: number = Date.now()): Promise<number> {
-    return Number(await this.redis.eval(LUA_PROMOTE_DUE, {
-      keys: [this.outboundDelayedKey, this.outboundStreamKey],
-      arguments: [now.toString(), this.maxStreamLength.toString(), "500"],
-    }));
-  }
-
   async getDelayedOutboundCount(): Promise<number> {
     if (!this.isConnected) throw new Error("Queue not connected");
-    return this.redis.zCard(this.outboundDelayedKey);
+    return this.redis.zCard(this.delayedKey(this.outboundStreamKey));
   }
 
   async *consumeOutbound(): AsyncIterable<{ messageId: string; job: OutboundJob }> {
@@ -527,7 +518,7 @@ export class RedisStreamsQueue {
 
     while (true) {
       try {
-        await this.promoteDueOutbound();
+        await this.promoteDue(this.outboundStreamKey);
 
         // Read pending messages first (crash recovery)
         const pending = await (this.outboundConsumerRedis as any).xAutoClaim(
@@ -579,11 +570,10 @@ export class RedisStreamsQueue {
   async enqueueOutboxIntent(intent: OutboxIntent): Promise<string> {
     if (!this.isConnected) throw new Error("Queue not connected");
 
-    const messageId = await this.redis.xAdd(
+    const messageId = await this.addWhenDue(
       this.outboxIntentStreamKey,
-      "*",
       this.serializeOutboxIntent(intent),
-      { TRIM: { strategy: "MAXLEN", strategyModifier: "~", threshold: this.maxStreamLength } },
+      intent.notBeforeMs,
     );
 
     logger.debug("Enqueued outbox intent", {
@@ -601,6 +591,8 @@ export class RedisStreamsQueue {
 
     while (true) {
       try {
+        await this.promoteDue(this.outboxIntentStreamKey);
+
         const pending = await (this.outboxIntentConsumerRedis as any).xAutoClaim(
           this.outboxIntentStreamKey,
           this.consumerGroup,
@@ -649,11 +641,10 @@ export class RedisStreamsQueue {
   async enqueueOriginReconciliation(job: OriginReconciliationJob): Promise<string> {
     if (!this.isConnected) throw new Error("Queue not connected");
 
-    const messageId = await this.redis.xAdd(
+    const messageId = await this.addWhenDue(
       this.originReconcileStreamKey,
-      "*",
       this.serializeOriginReconciliationJob(job),
-      { TRIM: { strategy: "MAXLEN", strategyModifier: "~", threshold: this.maxStreamLength } },
+      job.notBeforeMs,
     );
 
     logger.debug("Enqueued origin reconciliation job", {
@@ -670,6 +661,8 @@ export class RedisStreamsQueue {
 
     while (true) {
       try {
+        await this.promoteDue(this.originReconcileStreamKey);
+
         const pending = await (this.originReconcileConsumerRedis as any).xAutoClaim(
           this.originReconcileStreamKey,
           this.consumerGroup,
@@ -1165,6 +1158,30 @@ export class RedisStreamsQueue {
         throw err;
       }
     }
+  }
+
+  // A stream hands out entries at once, so an entry that must wait is held in a sorted set beside it.
+  private delayedKey(streamKey: string): string {
+    return `${streamKey}:delayed`;
+  }
+
+  /** Store an entry. Returns its stream id, or "" if it is waiting for its time. */
+  private async addWhenDue(streamKey: string, fields: Record<string, string>, notBeforeMs: number): Promise<string> {
+    if (notBeforeMs > Date.now()) {
+      await this.redis.zAdd(this.delayedKey(streamKey), { score: notBeforeMs, value: JSON.stringify(fields) });
+      return "";
+    }
+    return this.redis.xAdd(streamKey, "*", fields, {
+      TRIM: { strategy: "MAXLEN", strategyModifier: "~", threshold: this.maxStreamLength },
+    });
+  }
+
+  /** Move waiting entries whose time has come into the stream. */
+  private async promoteDue(streamKey: string, now: number = Date.now()): Promise<void> {
+    await this.redis.eval(LUA_PROMOTE_DUE, {
+      keys: [this.delayedKey(streamKey), streamKey],
+      arguments: [now.toString(), this.maxStreamLength.toString(), "500"],
+    });
   }
 
   private isMissingConsumerGroupError(error: unknown): boolean {

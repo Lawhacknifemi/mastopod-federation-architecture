@@ -1,6 +1,6 @@
 /**
- * Delivery must not lose work: retries wait their turn, crashes are recovered, and a handoff that is
- * repeated queues nothing twice. Needs a real, disposable Redis (it is flushed):
+ * Queued work must not be lost or spun on: retries wait their turn, crashes are recovered, and a
+ * handoff that is repeated queues nothing twice. Needs a real, disposable Redis (it is flushed):
  *
  *   REDIS_TEST_URL=redis://127.0.0.1:6399 npx vitest run src/delivery/tests/DeliveryDurability.redis.test.ts
  */
@@ -13,7 +13,17 @@ vi.mock("../../utils/logger.js", () => {
 import { createServer, type Server } from "node:http";
 import { createClient } from "redis";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { RedisStreamsQueue, type OutboundJob } from "../../queue/sidecar-redis-queue.js";
+import {
+  createOutboxIntent,
+  createVerifiedInboundEnvelope,
+  RedisStreamsQueue,
+  type OriginReconciliationJob,
+  type OutboundJob,
+} from "../../queue/sidecar-redis-queue.js";
+import { DEFAULT_ACTIVITYPUB_OUTBOUND_DELIVERY_POLICY } from "../../protocol-bridge/projectors/activitypub/ActivityPubDeliveryPolicy.js";
+import { InboundWorker } from "../inbound-worker.js";
+import { OriginReconciliationWorker } from "../origin-reconciliation-worker.js";
+import { createOutboxIntentWorker } from "../outbox-intent-worker.js";
 import { createOutboundWorker, type OutboundWorker } from "../outbound-worker.js";
 
 const redisUrl = process.env["REDIS_TEST_URL"];
@@ -154,5 +164,101 @@ describe.skipIf(!redisUrl)("outbound delivery durability (real Redis)", () => {
     expect(await queue.enqueueOutboundOnce(jobs)).toEqual({ enqueued: 2, duplicates: 0 });
     expect(await queue.enqueueOutboundOnce([...jobs, jobs[0]!])).toEqual({ enqueued: 0, duplicates: 3 });
     expect(await queue.getStreamLength("outbound")).toBe(2);
+  });
+
+  const intent = (notBeforeMs: number) => ({
+    ...createOutboxIntent({
+      activityId: "activity-1",
+      actorUri: "http://localhost:3000/alice",
+      activity: JSON.stringify({ id: "activity-1", type: "Like" }),
+      targets: [],
+    }),
+    notBeforeMs,
+  });
+  const envelope = (notBeforeMs: number) => ({
+    ...createVerifiedInboundEnvelope({
+      path: "/inbox",
+      body: JSON.stringify({ id: "activity-1", type: "Like" }),
+      remoteIp: "127.0.0.1",
+      verifiedActorUri: "https://remote.example/users/bob",
+      headers: {},
+    }),
+    notBeforeMs,
+  });
+  const reconciliation = (notBeforeMs: number): OriginReconciliationJob => ({
+    jobId: "reconcile-1",
+    originObjectUrl: "https://remote.example/notes/1",
+    reason: "conversation-hydration",
+    createdAt: Date.now(),
+    attempt: 0,
+    maxAttempts: 3,
+    notBeforeMs,
+    windowExpiresAt: Date.now() + 600_000,
+    lastFingerprint: "",
+    unchangedSuccesses: 0,
+    notFoundCount: 0,
+  });
+
+  const others = [
+    {
+      name: "outbox events",
+      stream: "ap:queue:outbox-intent:v1",
+      add: (queue: RedisStreamsQueue, due: number) => queue.enqueueOutboxIntent(intent(due)),
+      consume: (queue: RedisStreamsQueue) => queue.consumeOutboxIntents(),
+      worker: (queue: RedisStreamsQueue) =>
+        createOutboxIntentWorker(queue, null, {
+          activityPubOutboundDeliveryPolicy: DEFAULT_ACTIVITYPUB_OUTBOUND_DELIVERY_POLICY,
+        }),
+    },
+    {
+      name: "incoming activities",
+      stream: "ap:queue:inbound:v1",
+      add: (queue: RedisStreamsQueue, due: number) => queue.enqueueInbound(envelope(due)),
+      consume: (queue: RedisStreamsQueue) => queue.consumeInbound(),
+      worker: (queue: RedisStreamsQueue) =>
+        new InboundWorker(queue, {} as never, {
+          concurrency: 1,
+          activityPodsUrl: "http://127.0.0.1:1",
+          activityPodsToken: "test",
+          requestTimeoutMs: 1000,
+          userAgent: "test",
+          fedifyRuntimeIntegrationEnabled: false,
+        }),
+    },
+    {
+      name: "remote post re-checks",
+      stream: "ap:queue:origin-reconcile:v1",
+      add: (queue: RedisStreamsQueue, due: number) => queue.enqueueOriginReconciliation(reconciliation(due)),
+      consume: (queue: RedisStreamsQueue) => queue.consumeOriginReconciliation(),
+      worker: (queue: RedisStreamsQueue) =>
+        new OriginReconciliationWorker(queue, {} as never, { concurrency: 1 } as never),
+    },
+  ];
+
+  describe.each(others)("waiting $name", ({ stream, add, consume, worker: makeWorker }) => {
+    it("are left alone until their time, not picked up over and over", async () => {
+      const queue = await connect("worker-a");
+      const worker = makeWorker(queue);
+      void worker.start();
+      await add(queue, Date.now() + 60_000);
+      await sleep(1000);
+      // Every pickup of a waiting entry used to write it to the stream again.
+      expect(await admin.xLen(stream)).toBe(0);
+      expect(await admin.zCard(`${stream}:delayed`)).toBe(1);
+      const stopped = worker.stop();
+      await add(queue, 0);
+      await stopped;
+    });
+
+    it("are handed out once their time comes", async () => {
+      const queue = await connect("worker-a");
+      const due = Date.now() + 700;
+      await add(queue, due);
+      const entries = consume(queue)[Symbol.asyncIterator]();
+      await entries.next();
+      expect(Date.now()).toBeGreaterThanOrEqual(due);
+      expect(await admin.zCard(`${stream}:delayed`)).toBe(0);
+      await entries.return?.();
+    });
   });
 });

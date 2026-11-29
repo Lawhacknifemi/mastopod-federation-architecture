@@ -147,6 +147,19 @@ describe("OutboxIntentWorker", () => {
     expect(queue.enqueueOutboundBatchForIntent).not.toHaveBeenCalled();
   });
 
+  it("keeps the entry when its retry cannot be stored", async () => {
+    const queue = makeQueue({
+      enqueueOutboxIntent: vi.fn().mockRejectedValue(new Error("redis unavailable")),
+    });
+    const redpanda = makeRedpanda({
+      publishToStream1: vi.fn().mockRejectedValue(new Error("broker unavailable")),
+    });
+    const worker = new TestOutboxIntentWorker(queue, redpanda, makeConfig());
+
+    await expect(worker.runIntent("msg-keep", makeIntent())).rejects.toThrow("redis unavailable");
+    expect(queue.ack).not.toHaveBeenCalled();
+  });
+
   it("acks duplicate completed intents without re-publishing or re-enqueueing", async () => {
     const completedAt = Date.now() - 10;
     const queue = makeQueue({
