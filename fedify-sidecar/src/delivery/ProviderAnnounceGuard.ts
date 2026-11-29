@@ -49,21 +49,21 @@ export class ProviderAnnounceGuard {
   }
 
   /**
-   * Claim the (actorUri, objectId) pair as new.
+   * Claim the (actorUri, objectId) pair for one queued entry.
    *
    * Returns true if this is the first Announce of this object by this actor
-   * within the TTL window and the slot has been atomically claimed.
-   * Returns false when the same semantic boost has already been processed
-   * and should be suppressed.
+   * within the TTL window, or if this owner already holds the claim (a retry,
+   * or a reclaim after a crash). Returns false when another entry for the same
+   * semantic boost holds it, and this one should be suppressed.
    */
-  async claimIfNew(actorUri: string, objectId: string): Promise<boolean> {
+  async claimIfNew(actorUri: string, objectId: string, ownerId: string): Promise<boolean> {
     const digest = createHash("sha256")
       .update(actorUri)
       .update("::")
       .update(objectId)
       .digest("hex");
     const key = `ap:announce:v1:${digest}`;
-    const result = await this.redis.set(key, "1", "EX", this.ttlSeconds, "NX");
-    return result === "OK";
+    const result = await this.redis.set(key, ownerId, "EX", this.ttlSeconds, "NX");
+    return result === "OK" || (await this.redis.get(key)) === ownerId;
   }
 }
