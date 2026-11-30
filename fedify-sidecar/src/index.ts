@@ -2335,6 +2335,8 @@ async function main() {
       const envelope = createInboundEnvelope({
         method: "POST",
         path,
+        // The signature covers the address the sender used, which `path` may rename.
+        signedPath: request.url,
         headers: normalizeHeaders(request.headers),
         body: request.body as string,
         remoteIp: request.ip,

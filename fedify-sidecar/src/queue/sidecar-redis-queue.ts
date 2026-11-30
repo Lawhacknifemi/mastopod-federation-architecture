@@ -53,7 +53,10 @@ export interface QueueConfig {
 export interface InboundEnvelope {
   envelopeId: string;
   method: string;
+  /** Where the activity is delivered to in ActivityPods. */
   path: string;
+  /** The request target the sender signed, when the delivery path differs from it. */
+  signedPath?: string;
   headers: Record<string, string>;
   body: string;
   remoteIp: string;
@@ -327,6 +330,7 @@ export class RedisStreamsQueue {
         attempt: envelope.attempt.toString(),
         notBeforeMs: envelope.notBeforeMs.toString(),
         verification: envelope.verification ? JSON.stringify(envelope.verification) : "",
+        signedPath: envelope.signedPath ?? "",
       },
       envelope.notBeforeMs,
     );
@@ -396,6 +400,7 @@ export class RedisStreamsQueue {
       attempt: parseInt(fields["attempt"] || "0", 10),
       notBeforeMs: parseInt(fields["notBeforeMs"] || "0", 10),
       verification: this.parseInboundVerification(fields["verification"], messageId),
+      ...(fields["signedPath"] ? { signedPath: fields["signedPath"] } : {}),
     };
   }
 
@@ -1414,6 +1419,7 @@ function normalizeQueueBatchCount(
 export function createInboundEnvelope(params: {
   method: string;
   path: string;
+  signedPath?: string;
   headers: Record<string, string>;
   body: string;
   remoteIp: string;
@@ -1423,6 +1429,7 @@ export function createInboundEnvelope(params: {
     envelopeId: crypto.randomUUID(),
     method: params.method,
     path: params.path,
+    ...(params.signedPath ? { signedPath: params.signedPath } : {}),
     headers: params.headers,
     body: params.body,
     remoteIp: params.remoteIp,

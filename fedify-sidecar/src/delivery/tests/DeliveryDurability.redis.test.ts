@@ -158,6 +158,15 @@ describe.skipIf(!redisUrl)("outbound delivery durability (real Redis)", () => {
     expect(requests).toBe(1);
   });
 
+  it("keeps the signed address of an incoming request through the queue and its delay", async () => {
+    const queue = await connect("worker-a");
+    await queue.enqueueInbound({ ...envelope(Date.now() + 300), signedPath: "/sharedInbox" });
+    const entries = queue.consumeInbound()[Symbol.asyncIterator]();
+    const { value } = await entries.next();
+    expect([value!.envelope.path, value!.envelope.signedPath]).toEqual(["/inbox", "/sharedInbox"]);
+    await entries.return?.();
+  });
+
   it("queues a repeated handoff only once", async () => {
     const queue = await connect("worker-a");
     const jobs = [job(), job({ jobId: "activity-1::other", targetInbox: `${inbox}2` })];

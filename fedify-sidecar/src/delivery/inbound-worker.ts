@@ -1872,7 +1872,7 @@ export class InboundWorker {
     try {
       const check = checkSignedRequest({
         method: envelope.method,
-        path: envelope.path,
+        path: envelope.signedPath ?? envelope.path,
         headers: envelope.headers,
         body: envelope.body,
         receivedAt: envelope.receivedAt,
