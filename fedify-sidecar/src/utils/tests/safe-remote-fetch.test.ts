@@ -12,7 +12,10 @@ describe("safe remote fetch", () => {
 
   beforeAll(async () => {
     server = createServer((req, res) => {
-      if (req.url === "/moved") return res.writeHead(302, { location: "/doc" }).end();
+      if (req.url === "/moved") {
+        res.writeHead(302, { location: "/doc" }).end();
+        return;
+      }
       res.writeHead(200, { "content-type": "application/activity+json" }).end('{"id":"here"}');
     });
     server.on("connection", () => {
