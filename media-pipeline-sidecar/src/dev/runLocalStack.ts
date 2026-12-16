@@ -137,18 +137,24 @@ function shutdown(signal: NodeJS.Signals): void {
       runtime.restartTimer = null;
     }
 
-    if (runtime.process && !runtime.process.killed) {
+    if (isRunning(runtime.process)) {
       runtime.process.kill('SIGTERM');
     }
   }
 
   setTimeout(() => {
     for (const runtime of runtimes.values()) {
-      if (runtime.process && !runtime.process.killed) {
+      if (isRunning(runtime.process)) {
+        log('service-force-killed', { service: runtime.definition.name });
         runtime.process.kill('SIGKILL');
       }
     }
   }, 5_000).unref();
+}
+
+// True until the child has exited; `killed` only means a signal was sent.
+function isRunning(child: ChildProcess | null): child is ChildProcess {
+  return child !== null && child.exitCode === null && child.signalCode === null;
 }
 
 process.on('SIGINT', () => shutdown('SIGINT'));

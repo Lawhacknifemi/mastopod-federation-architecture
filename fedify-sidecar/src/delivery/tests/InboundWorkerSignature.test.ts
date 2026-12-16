@@ -40,6 +40,8 @@ interface Attempt {
   actor?: string;
   covered?: string[];
   signedHost?: string;
+  /** The address the sender used, when it is renamed before delivery. */
+  sentTo?: string;
   date?: Date;
   /** Sent in place of the signed body. */
   sentBody?: string;
@@ -65,7 +67,9 @@ async function deliver(attempt: Attempt = {}) {
     digest: `SHA-256=${createHash("sha256").update(body).digest("base64")}`,
   };
   const text = covered
-    .map((name) => (name === "(request-target)" ? "(request-target): post /bob/inbox" : `${name}: ${headers[name]}`))
+    .map((name) =>
+      name === "(request-target)" ? `(request-target): post ${attempt.sentTo ?? "/bob/inbox"}` : `${name}: ${headers[name]}`,
+    )
     .join("\n");
   const signature = createSign("RSA-SHA256").update(text).sign(attempt.signer ?? alice.privateKey, "base64");
   headers["signature"] = `keyId="${attempt.keyId ?? `${ALICE}#main-key`}",headers="${covered.join(" ")}",signature="${signature}"`;
@@ -101,7 +105,14 @@ async function deliver(attempt: Attempt = {}) {
   });
   await worker.run(
     "msg-1",
-    createInboundEnvelope({ method: "POST", path: "/bob/inbox", headers, body: sent, remoteIp: "203.0.113.9" }),
+    createInboundEnvelope({
+      method: "POST",
+      path: "/bob/inbox",
+      ...(attempt.sentTo ? { signedPath: attempt.sentTo } : {}),
+      headers,
+      body: sent,
+      remoteIp: "203.0.113.9",
+    }),
   );
   return { forwarded, refused: refused.join("; ") };
 }
@@ -118,6 +129,10 @@ describe("InboundWorker signatures", () => {
       documents: { [keyId]: { id: keyId, owner: ALICE, publicKeyPem: alice.publicKey } },
     });
     expect(result.forwarded).toEqual([ALICE]);
+  });
+
+  it("checks the signature against the address the sender used, even if delivery renames it", async () => {
+    expect((await deliver({ sentTo: "/sharedInbox" })).forwarded).toEqual([ALICE]);
   });
 
   const forgeries: Array<[string, Attempt, RegExp]> = [

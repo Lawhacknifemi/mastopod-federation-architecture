@@ -245,6 +245,7 @@ function makeNullQueue(opts: { blockedDomains?: Set<string> } = {}) {
     moveToDlq: vi.fn().mockResolvedValue(undefined),
     checkIdempotency: vi.fn().mockResolvedValue(true),
     clearIdempotency: vi.fn().mockResolvedValue(undefined),
+    markDelivered: vi.fn().mockResolvedValue(undefined),
     isDomainBlocked: vi.fn().mockImplementation(async (domain: string) =>
       opts.blockedDomains ? opts.blockedDomains.has(domain) : false,
     ),

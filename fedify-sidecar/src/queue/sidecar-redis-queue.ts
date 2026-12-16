@@ -53,7 +53,10 @@ export interface QueueConfig {
 export interface InboundEnvelope {
   envelopeId: string;
   method: string;
+  /** Where the activity is delivered to in ActivityPods. */
   path: string;
+  /** The request target the sender signed, when the delivery path differs from it. */
+  signedPath?: string;
   headers: Record<string, string>;
   body: string;
   remoteIp: string;
@@ -147,6 +150,52 @@ export interface DLQEntry {
 // ============================================================================
 // Redis Streams Queue Implementation
 // ============================================================================
+
+/** How long a job stays known, so a repeated handoff of the same delivery queues nothing. */
+const HANDOFF_MEMORY_SECONDS = 7 * 24 * 60 * 60;
+
+/** XADD an entry stored as a JSON object of its stream fields. */
+const LUA_ADD_STORED_JOB = `
+  local function add(stream, maxLen, stored)
+    local fields = {}
+    for name, value in pairs(cjson.decode(stored)) do
+      fields[#fields + 1] = name
+      fields[#fields + 1] = value
+    end
+    redis.call('XADD', stream, 'MAXLEN', '~', maxLen, '*', unpack(fields))
+  end
+`;
+
+/** KEYS: delayed set, stream. ARGV: now, maxLen, limit. Moves due entries to the stream, atomically. */
+const LUA_PROMOTE_DUE = `${LUA_ADD_STORED_JOB}
+  local due = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1], 'LIMIT', 0, ARGV[3])
+  for _, stored in ipairs(due) do
+    add(KEYS[2], ARGV[2], stored)
+    redis.call('ZREM', KEYS[1], stored)
+  end
+  return #due
+`;
+
+/** KEYS: stream, one marker per job. ARGV: maxLen, ttl, one stored job per marker. */
+const LUA_ENQUEUE_ONCE = `${LUA_ADD_STORED_JOB}
+  local added = 0
+  for i = 2, #KEYS do
+    if redis.call('EXISTS', KEYS[i]) == 0 then
+      add(KEYS[1], ARGV[1], ARGV[i + 1])
+      redis.call('SET', KEYS[i], '1', 'EX', ARGV[2])
+      added = added + 1
+    end
+  end
+  return added
+`;
+
+/** KEYS: claim. ARGV: owner, ttl. Free, or already held by this owner. */
+const LUA_CLAIM_DELIVERY = `
+  local holder = redis.call('GET', KEYS[1])
+  if holder and holder ~= ARGV[1] then return 0 end
+  redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2])
+  return 1
+`;
 
 export class RedisStreamsQueue {
   private redis: RedisClientType;
@@ -268,9 +317,8 @@ export class RedisStreamsQueue {
   async enqueueInbound(envelope: InboundEnvelope): Promise<void> {
     if (!this.isConnected) throw new Error("Queue not connected");
 
-    const messageId = await this.redis.xAdd(
+    const messageId = await this.addWhenDue(
       this.inboundStreamKey,
-      "*",
       {
         envelopeId: envelope.envelopeId,
         method: envelope.method,
@@ -282,8 +330,9 @@ export class RedisStreamsQueue {
         attempt: envelope.attempt.toString(),
         notBeforeMs: envelope.notBeforeMs.toString(),
         verification: envelope.verification ? JSON.stringify(envelope.verification) : "",
+        signedPath: envelope.signedPath ?? "",
       },
-      { TRIM: { strategy: "MAXLEN", strategyModifier: "~", threshold: this.maxStreamLength } }
+      envelope.notBeforeMs,
     );
 
     logger.debug("Enqueued inbound envelope", { envelopeId: envelope.envelopeId, messageId });
@@ -294,6 +343,8 @@ export class RedisStreamsQueue {
 
     while (true) {
       try {
+        await this.promoteDue(this.inboundStreamKey);
+
         // Read pending messages first (crash recovery)
         const pending = await (this.inboundConsumerRedis as any).xAutoClaim(
           this.inboundStreamKey,
@@ -349,6 +400,7 @@ export class RedisStreamsQueue {
       attempt: parseInt(fields["attempt"] || "0", 10),
       notBeforeMs: parseInt(fields["notBeforeMs"] || "0", 10),
       verification: this.parseInboundVerification(fields["verification"], messageId),
+      ...(fields["signedPath"] ? { signedPath: fields["signedPath"] } : {}),
     };
   }
 
@@ -397,7 +449,18 @@ export class RedisStreamsQueue {
       const chunk = jobs.slice(index, index + chunkSize);
       const multi = this.redis.multi();
 
-      for (const job of chunk) {
+      const now = Date.now();
+      const delayed = chunk.filter((job) => job.notBeforeMs > now);
+      const ready = chunk.filter((job) => job.notBeforeMs <= now);
+
+      // A stream hands out entries at once, so a job that must wait is held in a sorted set instead.
+      for (const job of delayed) {
+        multi.zAdd(this.delayedKey(this.outboundStreamKey), {
+          score: job.notBeforeMs,
+          value: JSON.stringify(this.serializeOutboundJob(job)),
+        });
+      }
+      for (const job of ready) {
         multi.xAdd(
           this.outboundStreamKey,
           "*",
@@ -411,7 +474,7 @@ export class RedisStreamsQueue {
         throw new Error("Redis multi enqueue returned no results");
       }
 
-      for (const result of execResults) {
+      for (const result of execResults.slice(delayed.length)) {
         if (typeof result !== "string") {
           throw new Error("Redis multi enqueue returned a non-string message id");
         }
@@ -428,11 +491,40 @@ export class RedisStreamsQueue {
     return messageIds;
   }
 
+  /**
+   * Queue deliveries handed over by ActivityPods. A jobId already queued is skipped, so a repeated
+   * handoff is harmless, and recipients sharing an inbox cause one delivery. All or nothing per chunk.
+   */
+  async enqueueOutboundOnce(jobs: OutboundJob[]): Promise<{ enqueued: number; duplicates: number }> {
+    if (!this.isConnected) throw new Error("Queue not connected");
+
+    let enqueued = 0;
+    for (let index = 0; index < jobs.length; index += 250) {
+      const chunk = jobs.slice(index, index + 250);
+      enqueued += Number(await this.redis.eval(LUA_ENQUEUE_ONCE, {
+        keys: [this.outboundStreamKey, ...chunk.map((job) => `ap:handoff:outbound:${job.jobId}`)],
+        arguments: [
+          this.maxStreamLength.toString(),
+          HANDOFF_MEMORY_SECONDS.toString(),
+          ...chunk.map((job) => JSON.stringify(this.serializeOutboundJob(job))),
+        ],
+      }));
+    }
+    return { enqueued, duplicates: jobs.length - enqueued };
+  }
+
+  async getDelayedOutboundCount(): Promise<number> {
+    if (!this.isConnected) throw new Error("Queue not connected");
+    return this.redis.zCard(this.delayedKey(this.outboundStreamKey));
+  }
+
   async *consumeOutbound(): AsyncIterable<{ messageId: string; job: OutboundJob }> {
     if (!this.isConnected) throw new Error("Queue not connected");
 
     while (true) {
       try {
+        await this.promoteDue(this.outboundStreamKey);
+
         // Read pending messages first (crash recovery)
         const pending = await (this.outboundConsumerRedis as any).xAutoClaim(
           this.outboundStreamKey,
@@ -483,11 +575,10 @@ export class RedisStreamsQueue {
   async enqueueOutboxIntent(intent: OutboxIntent): Promise<string> {
     if (!this.isConnected) throw new Error("Queue not connected");
 
-    const messageId = await this.redis.xAdd(
+    const messageId = await this.addWhenDue(
       this.outboxIntentStreamKey,
-      "*",
       this.serializeOutboxIntent(intent),
-      { TRIM: { strategy: "MAXLEN", strategyModifier: "~", threshold: this.maxStreamLength } },
+      intent.notBeforeMs,
     );
 
     logger.debug("Enqueued outbox intent", {
@@ -505,6 +596,8 @@ export class RedisStreamsQueue {
 
     while (true) {
       try {
+        await this.promoteDue(this.outboxIntentStreamKey);
+
         const pending = await (this.outboxIntentConsumerRedis as any).xAutoClaim(
           this.outboxIntentStreamKey,
           this.consumerGroup,
@@ -553,11 +646,10 @@ export class RedisStreamsQueue {
   async enqueueOriginReconciliation(job: OriginReconciliationJob): Promise<string> {
     if (!this.isConnected) throw new Error("Queue not connected");
 
-    const messageId = await this.redis.xAdd(
+    const messageId = await this.addWhenDue(
       this.originReconcileStreamKey,
-      "*",
       this.serializeOriginReconciliationJob(job),
-      { TRIM: { strategy: "MAXLEN", strategyModifier: "~", threshold: this.maxStreamLength } },
+      job.notBeforeMs,
     );
 
     logger.debug("Enqueued origin reconciliation job", {
@@ -574,6 +666,8 @@ export class RedisStreamsQueue {
 
     while (true) {
       try {
+        await this.promoteDue(this.originReconcileStreamKey);
+
         const pending = await (this.originReconcileConsumerRedis as any).xAutoClaim(
           this.originReconcileStreamKey,
           this.consumerGroup,
@@ -765,15 +859,25 @@ export class RedisStreamsQueue {
   // Idempotency Control
   // ==========================================================================
 
-  async checkIdempotency(job: OutboundJob): Promise<boolean> {
+  /**
+   * Claim the right to send a job. The claim belongs to one stream entry: if its worker dies, the
+   * reclaimed entry may claim again, while any other entry for the same job is a duplicate.
+   */
+  async checkIdempotency(job: OutboundJob, ownerId: string): Promise<boolean> {
     if (!this.isConnected) throw new Error("Queue not connected");
 
-    const key = `ap:idempotency:outbound:${job.jobId}`;
-    const claimed = await this.redis.set(key, "1", {
-      EX: 86400,
-      NX: true,
+    const claimed = await this.redis.eval(LUA_CLAIM_DELIVERY, {
+      keys: [`ap:idempotency:outbound:${job.jobId}`],
+      arguments: [ownerId, "86400"],
     });
-    return claimed === "OK";
+    return Number(claimed) === 1;
+  }
+
+  /** Replace the claim once sent, so that not even the claiming entry sends it again. */
+  async markDelivered(job: OutboundJob): Promise<void> {
+    if (!this.isConnected) throw new Error("Queue not connected");
+
+    await this.redis.set(`ap:idempotency:outbound:${job.jobId}`, "delivered", { EX: 86400 });
   }
 
   async clearIdempotency(job: OutboundJob): Promise<void> {
@@ -1061,6 +1165,30 @@ export class RedisStreamsQueue {
     }
   }
 
+  // A stream hands out entries at once, so an entry that must wait is held in a sorted set beside it.
+  private delayedKey(streamKey: string): string {
+    return `${streamKey}:delayed`;
+  }
+
+  /** Store an entry. Returns its stream id, or "" if it is waiting for its time. */
+  private async addWhenDue(streamKey: string, fields: Record<string, string>, notBeforeMs: number): Promise<string> {
+    if (notBeforeMs > Date.now()) {
+      await this.redis.zAdd(this.delayedKey(streamKey), { score: notBeforeMs, value: JSON.stringify(fields) });
+      return "";
+    }
+    return this.redis.xAdd(streamKey, "*", fields, {
+      TRIM: { strategy: "MAXLEN", strategyModifier: "~", threshold: this.maxStreamLength },
+    });
+  }
+
+  /** Move waiting entries whose time has come into the stream. */
+  private async promoteDue(streamKey: string, now: number = Date.now()): Promise<void> {
+    await this.redis.eval(LUA_PROMOTE_DUE, {
+      keys: [this.delayedKey(streamKey), streamKey],
+      arguments: [now.toString(), this.maxStreamLength.toString(), "500"],
+    });
+  }
+
   private isMissingConsumerGroupError(error: unknown): boolean {
     return error instanceof Error && error.message.includes("NOGROUP");
   }
@@ -1291,6 +1419,7 @@ function normalizeQueueBatchCount(
 export function createInboundEnvelope(params: {
   method: string;
   path: string;
+  signedPath?: string;
   headers: Record<string, string>;
   body: string;
   remoteIp: string;
@@ -1300,6 +1429,7 @@ export function createInboundEnvelope(params: {
     envelopeId: crypto.randomUUID(),
     method: params.method,
     path: params.path,
+    ...(params.signedPath ? { signedPath: params.signedPath } : {}),
     headers: params.headers,
     body: params.body,
     remoteIp: params.remoteIp,

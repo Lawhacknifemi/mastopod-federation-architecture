@@ -118,6 +118,19 @@ describe("OriginReconciliationWorker", () => {
     expect(queue.ack).toHaveBeenCalledWith("origin_reconcile", "msg-1");
   });
 
+  it("keeps the entry when it cannot be rescheduled", async () => {
+    for (const job of [makeJob({ notBeforeMs: Date.now() + 60_000 }), makeJob()]) {
+      const queue = makeQueue({
+        enqueueOriginReconciliation: vi.fn().mockRejectedValue(new Error("redis unavailable")),
+        checkDomainRateLimit: vi.fn().mockResolvedValue(false),
+      });
+      const worker = new TestOriginReconciliationWorker(queue, makeSigningClient(), makeConfig());
+
+      await expect(worker.runJob("msg-keep", job)).rejects.toThrow("redis unavailable");
+      expect(queue.ack).not.toHaveBeenCalled();
+    }
+  });
+
   it("stops after repeated unchanged fetches", async () => {
     const queue = makeQueue();
     const signingClient = makeSigningClient();

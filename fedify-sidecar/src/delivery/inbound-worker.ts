@@ -173,7 +173,7 @@ export interface InboundWorkerConfig {
    * Supersedes the in-process seenActivityIds for production deployments.
    */
   inboundIdempotencyGuard?: {
-    claimIfNew(activityId: string): Promise<boolean>;
+    claimIfNew(activityId: string, ownerId: string): Promise<boolean>;
   };
   /**
    * Optional provider-level Announce (boost) aggregator.
@@ -188,7 +188,7 @@ export interface InboundWorkerConfig {
    * deduplicates by activity ID).
    */
   announceAggregator?: {
-    claimIfNew(actorUri: string, objectId: string): Promise<boolean>;
+    claimIfNew(actorUri: string, objectId: string, ownerId: string): Promise<boolean>;
   };
   /**
    * Full set of provider actor URIs (canonical + aliases, e.g.
@@ -595,6 +595,7 @@ export class InboundWorker {
   private adapter: FederationRuntimeAdapter;
   private isRunning = false;
   private activeJobs = 0;
+  private readonly inFlight = new Set<string>();
 
   constructor(
     queue: RedisStreamsQueue,
@@ -1054,6 +1055,9 @@ export class InboundWorker {
    * Process a single inbound envelope
    */
   protected async processEnvelope(messageId: string, envelope: InboundEnvelope): Promise<void> {
+    // An entry slower than the reclaim time is handed to us again while still running.
+    if (this.inFlight.has(messageId)) return;
+    this.inFlight.add(messageId);
     this.activeJobs++;
 
     try {
@@ -1069,8 +1073,8 @@ export class InboundWorker {
       if (this.config.capabilityGate) {
         const gate = this.config.capabilityGate("ap.federation.ingress");
         if (!gate.allowed) {
-          await this.queue.ack("inbound", messageId);
           await this.queue.moveToDlq("inbound", envelope, gate.message || `Capability denied: ${gate.reasonCode || "feature_disabled"}`);
+          await this.queue.ack("inbound", messageId);
           logger.warn("Inbound processing skipped by capability gate", {
             envelopeId: envelope.envelopeId,
             capabilityId: "ap.federation.ingress",
@@ -1085,8 +1089,8 @@ export class InboundWorker {
       try {
         activity = JSON.parse(envelope.body);
       } catch (err) {
-        await this.queue.ack("inbound", messageId);
         await this.queue.moveToDlq("inbound", envelope, "Invalid JSON body");
+        await this.queue.ack("inbound", messageId);
         logger.warn("Invalid JSON in inbound envelope", { envelopeId: envelope.envelopeId });
         return;
       }
@@ -1097,8 +1101,8 @@ export class InboundWorker {
 
       if (!activity.type || !activity.actor) {
         metrics.inboundActivityPubActivities.inc({ stage: "rejected", activity_type: activityType });
-        await this.queue.ack("inbound", messageId);
         await this.queue.moveToDlq("inbound", envelope, "Missing required activity fields");
+        await this.queue.ack("inbound", messageId);
         logger.warn("Invalid activity structure", { envelopeId: envelope.envelopeId });
         return;
       }
@@ -1313,7 +1317,8 @@ export class InboundWorker {
 
         // Durable Redis idempotency guard (production path — survives restarts).
         if (this.config.inboundIdempotencyGuard) {
-          const isNew = await this.config.inboundIdempotencyGuard.claimIfNew(activityId);
+          // The envelope ID survives retries and reclaims, so those are not duplicates.
+          const isNew = await this.config.inboundIdempotencyGuard.claimIfNew(activityId, envelope.envelopeId);
           if (!isNew) {
             metrics.inboundActivityPubActivities.inc({ stage: "duplicate", activity_type: activityType });
             await this.queue.ack("inbound", messageId);
@@ -1351,7 +1356,11 @@ export class InboundWorker {
       if (activityType === "Announce" && this.config.announceAggregator) {
         const objectId = extractAnnounceObjectId(activity);
         if (objectId) {
-          const isNew = await this.config.announceAggregator.claimIfNew(verifiedActorUri, objectId);
+          const isNew = await this.config.announceAggregator.claimIfNew(
+            verifiedActorUri,
+            objectId,
+            envelope.envelopeId,
+          );
           if (!isNew) {
             metrics.inboundActivityPubActivities.inc({ stage: "announce_aggregated", activity_type: activityType });
             await this.queue.ack("inbound", messageId);
@@ -1548,8 +1557,8 @@ export class InboundWorker {
           forwardedSuccessfully = true;
         } catch (err: any) {
           metrics.inboundActivityPubActivities.inc({ stage: "failed_forward", activity_type: activityType });
-          await this.queue.ack("inbound", messageId);
           await this.queue.moveToDlq("inbound", envelope, `Bridge forward failed: ${err.message}`);
+          await this.queue.ack("inbound", messageId);
           logger.warn("Injectable bridge forward failed", {
             envelopeId: envelope.envelopeId,
             error: err.message,
@@ -1561,7 +1570,6 @@ export class InboundWorker {
 
         if (!forwardResult.success) {
           metrics.inboundActivityPubActivities.inc({ stage: "failed_forward", activity_type: activityType });
-          await this.queue.ack("inbound", messageId);
 
           if (forwardResult.permanent || envelope.attempt >= MAX_INBOUND_ATTEMPTS) {
             await this.queue.moveToDlq(
@@ -1592,6 +1600,8 @@ export class InboundWorker {
               error: forwardResult.error,
             });
           }
+          // Only now that the retry or dead letter is stored may the entry be forgotten.
+          await this.queue.ack("inbound", messageId);
           return;
         }
         forwardedSuccessfully = true;
@@ -1723,8 +1733,12 @@ export class InboundWorker {
         envelopeId: envelope.envelopeId, 
         error: err.message 
       });
+      // Never drop what could not be processed: park it. If even that fails, the entry stays pending
+      // and is reclaimed later.
+      await this.queue.moveToDlq("inbound", envelope, `Worker processing error: ${err.message}`);
       await this.queue.ack("inbound", messageId);
     } finally {
+      this.inFlight.delete(messageId);
       this.activeJobs--;
     }
   }
@@ -1750,12 +1764,12 @@ export class InboundWorker {
     if (!verification.valid || !verification.actorUri) {
       const activityType = this.normalizeActivityType(activity?.type);
       metrics.inboundActivityPubActivities.inc({ stage: "rejected", activity_type: activityType });
-      await this.queue.ack("inbound", messageId);
       await this.queue.moveToDlq(
         "inbound",
         envelope,
         `Signature verification failed: ${verification.error}`,
       );
+      await this.queue.ack("inbound", messageId);
       logger.warn("Signature verification failed", {
         envelopeId: envelope.envelopeId,
         error: verification.error,
@@ -1794,12 +1808,12 @@ export class InboundWorker {
 
     if (!activityActorUri) {
       metrics.inboundActivityPubActivities.inc({ stage: "rejected", activity_type: activityType });
-      await this.queue.ack("inbound", messageId);
       await this.queue.moveToDlq(
         "inbound",
         envelope,
         "Activity actor is missing a resolvable URI",
       );
+      await this.queue.ack("inbound", messageId);
       logger.warn("Inbound activity actor URI missing", {
         envelopeId: envelope.envelopeId,
         verificationSource,
@@ -1809,12 +1823,12 @@ export class InboundWorker {
 
     if (activityActorUri !== verifiedActorUri) {
       metrics.inboundActivityPubActivities.inc({ stage: "rejected", activity_type: activityType });
-      await this.queue.ack("inbound", messageId);
       await this.queue.moveToDlq(
         "inbound",
         envelope,
         `Verified actor mismatch: envelope actor ${verifiedActorUri} != activity actor ${activityActorUri}`,
       );
+      await this.queue.ack("inbound", messageId);
       logger.warn("Inbound activity rejected due to actor mismatch", {
         envelopeId: envelope.envelopeId,
         verificationSource,
@@ -1858,7 +1872,7 @@ export class InboundWorker {
     try {
       const check = checkSignedRequest({
         method: envelope.method,
-        path: envelope.path,
+        path: envelope.signedPath ?? envelope.path,
         headers: envelope.headers,
         body: envelope.body,
         receivedAt: envelope.receivedAt,

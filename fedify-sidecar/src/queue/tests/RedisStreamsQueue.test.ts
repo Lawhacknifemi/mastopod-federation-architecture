@@ -14,6 +14,7 @@ type FakeRedisClient = {
   xPending: ReturnType<typeof vi.fn>;
   xAutoClaim: ReturnType<typeof vi.fn>;
   xReadGroup: ReturnType<typeof vi.fn>;
+  eval: ReturnType<typeof vi.fn>;
 };
 
 const fakeClients: FakeRedisClient[] = [];
@@ -39,6 +40,7 @@ function makeClient(overrides: Partial<FakeRedisClient> = {}): FakeRedisClient {
     xPending: vi.fn().mockResolvedValue({ pending: 0 }),
     xAutoClaim: vi.fn().mockResolvedValue({ messages: [] }),
     xReadGroup: vi.fn().mockResolvedValue([]),
+    eval: vi.fn().mockResolvedValue(0),
     ...overrides,
   };
 }

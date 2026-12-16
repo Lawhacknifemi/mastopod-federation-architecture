@@ -3,9 +3,10 @@
  *
  * Durable Redis-based idempotency guard for inbound ActivityPub activities.
  *
- * Uses SETNX (set-if-not-exists) with a configurable TTL to ensure each
- * activity ID is processed at most once, even across worker restarts or
- * during burst re-delivery from a remote server.
+ * Uses SETNX (set-if-not-exists) with a configurable TTL so that each activity
+ * ID is taken by one queued entry only, even across worker restarts or during
+ * burst re-delivery from a remote server. That entry keeps the claim for its
+ * retries and after a crash; every other entry is a duplicate.
  *
  * Keys are hashed with SHA-256 so that arbitrarily long or unusual activity
  * IDs (relative URIs, opaque strings) never exceed Redis key-length limits.
@@ -33,20 +34,21 @@ export class InboundIdempotencyGuard {
   }
 
   /**
-   * Attempt to atomically claim an activity ID as "seen".
+   * Attempt to atomically claim an activity ID for one queued entry.
    *
-   * Returns `true`  — first claim; the caller SHOULD process this activity.
-   * Returns `false` — already claimed; the caller MUST skip (duplicate).
+   * Returns `true`  — unclaimed, or already claimed by this owner (a retry, or
+   *                   a reclaim after a crash); the caller SHOULD process it.
+   * Returns `false` — claimed by another owner; the caller MUST skip (duplicate).
    *
-   * The operation is atomic: concurrent workers racing on the same activity ID
+   * The operation is atomic: concurrent entries racing on the same activity ID
    * will result in exactly one `true` return.
    */
-  async claimIfNew(activityId: string): Promise<boolean> {
+  async claimIfNew(activityId: string, ownerId: string): Promise<boolean> {
     const digest = createHash("sha256").update(activityId).digest("hex");
     const key = `ap:ingress:v1:${digest}`;
     // ioredis v5: redis.set(key, value, "EX", ttlSeconds, "NX")
-    // returns "OK" when the key was set (new), null when it already existed (dup).
-    const result = await this.redis.set(key, "1", "EX", this.ttlSeconds, "NX");
-    return result === "OK";
+    // returns "OK" when the key was set (new), null when it already existed.
+    const result = await this.redis.set(key, ownerId, "EX", this.ttlSeconds, "NX");
+    return result === "OK" || (await this.redis.get(key)) === ownerId;
   }
 }

@@ -84,8 +84,8 @@ import { RedisIdentityBindingRepository } from "./core-domain/identity/RedisIden
 // AT adapter — repo / alias
 import { RedisAtAliasStore } from "./at-adapter/repo/AtAliasStore.js";
 import { RedisAtprotoRepoRegistry } from "./atproto/repo/AtprotoRepoRegistry.js";
-import { DefaultAtRecordReader } from "./at-adapter/repo/AtRecordReader.js";
-import { DefaultAtCarExporter } from "./at-adapter/repo/AtCarExporter.js";
+import { ActivityPodsAtRecordReader } from "./at-adapter/repo/AtRecordReader.js";
+import { ActivityPodsAtCarExporter } from "./at-adapter/repo/AtCarExporter.js";
 import { DefaultAtRkeyService } from "./at-adapter/repo/AtRkeyService.js";
 import { DefaultAtRecordRefResolver } from "./at-adapter/repo/AtRecordRefResolver.js";
 import { DefaultAtTargetAliasResolver } from "./at-adapter/repo/AtTargetAliasResolver.js";
@@ -206,6 +206,7 @@ import {
   OutboundWebhookValidationError,
   resolveOutboundWebhookBackpressureConfigFromEnv,
 } from "./delivery/outbound-webhook.js";
+import { acceptDeliveryHandoff, isAuthorizedHandoff } from "./delivery/delivery-handoff.js";
 import { registerMrfAdminIntegration } from "./admin/mrf/integration.js";
 import { registerModerationBridgeIntegration } from "./admin/moderation/integration.js";
 import type { ModerationBridgeStore } from "./admin/moderation/types.js";
@@ -245,6 +246,7 @@ import { QdrantHydrator } from "./feed/QdrantHydrator.js";
 import { QdrantDocumentStore } from "./feed/QdrantDocumentStore.js";
 import type { FeedDefinition } from "./feed/contracts.js";
 import { registerFeedFastifyRoutes, attachFeedStreamWebSocket } from "./feed/fastify-routes.js";
+import { registerPublicFeedRoutes } from "./feed/public-routes.js";
 import { DurableStreamSubscriptionService, buildCapabilityLookup } from "./feed/DurableStreamSubscriptionService.js";
 import { FeedStreamKafkaConsumer } from "./feed/FeedStreamKafkaConsumer.js";
 import { UnifiedFeedBridge } from "./feed/UnifiedFeedBridge.js";
@@ -273,6 +275,9 @@ import { MediaAssetSyncConsumer } from "./media/MediaAssetSyncConsumer.js";
 import { evaluateMediaSignalPolicy } from "./media/MediaSignalPolicy.js";
 import type { MRFAdminStore } from "./admin/mrf/store.js";
 import { applyLocaleHeaders, resolveLocale, t as translateLocale } from "./http/locale.js";
+import { bootstrapDb, pool } from "./db/postgres.js";
+import { PostSyncWorker } from "./services/PostSyncWorker.js";
+
 
 function normalizeMrfAdminStoreMode(raw: string | undefined): "memory" | "redis" {
   if (raw === "memory" || raw === "redis") {
@@ -797,6 +802,7 @@ let unifiedFeedBridge: UnifiedFeedBridge | null = null;
 let fep3ab2Runtime: Fep3ab2Runtime | null = null;
 let entrywayRedisClient: Redis | null = null;
 let entrywayRecoveryWorker: EntrywayRecoveryWorker | null = null;
+let postSyncWorker: PostSyncWorker | null = null;
 let isShuttingDown = false;
 const startupState: StartupState = {
   mode: config.startupMode,
@@ -1445,6 +1451,24 @@ async function main() {
         },
       });
     }
+
+    // Initialize PostgreSQL cache database schema
+    startupTasks.push({
+      name: "bootstrap postgres database schema",
+      start: async () => {
+        await bootstrapDb();
+      },
+    });
+
+    // Start background post sync worker
+    postSyncWorker = new PostSyncWorker();
+    startupTasks.push({
+      name: "start post sync worker",
+      start: async () => {
+        postSyncWorker!.start();
+        logger.info("PostSyncWorker started");
+      },
+    });
 
     // Initialize outbound worker
     if (config.enableOutboundWorker) {
@@ -2192,6 +2216,15 @@ async function main() {
       checkStreamEntitlement,
     });
 
+    registerPublicFeedRoutes(app, {
+      feedService,
+      hydrationService,
+      // postSyncWorker is created later, during background startup — a
+      // getter reads the module variable at request time instead of
+      // capturing its (still-null) value at this registration point.
+      getPostSyncWorker: () => postSyncWorker,
+    });
+
     const enableFep3ab2Streaming = (process.env["ENABLE_FEP_3AB2_STREAMING"] ?? "true") !== "false";
     if (enableFep3ab2Streaming) {
       const activityPodsBaseUrl = process.env["ACTIVITYPODS_URL"] || "";
@@ -2302,6 +2335,8 @@ async function main() {
       const envelope = createInboundEnvelope({
         method: "POST",
         path,
+        // The signature covers the address the sender used, which `path` may rename.
+        signedPath: request.url,
         headers: normalizeHeaders(request.headers),
         body: request.body as string,
         remoteIp: request.ip,
@@ -2717,6 +2752,38 @@ async function main() {
       }
     });
 
+    // ActivityPods hands over delivery here when its DELIVERY_OWNER is "sidecar".
+    app.post("/webhook/delivery", async (request, reply) => {
+      if (!isAuthorizedHandoff(request.headers["authorization"] as string | undefined, config.sidecarToken)) {
+        reply.status(401).send({ error: "Unauthorized" });
+        return;
+      }
+      // Answering anything but 202 leaves the delivery with ActivityPods, which tries again.
+      if (!queue || !config.enableOutboundWorker || !capabilityGate("ap.federation.egress").allowed) {
+        reply.status(503).send({ error: "Delivery is not available" });
+        return;
+      }
+
+      try {
+        const body: unknown = typeof request.body === "string" ? JSON.parse(request.body) : request.body;
+        const result = await acceptDeliveryHandoff(body, {
+          queue,
+          policy: activityPubOutboundDeliveryPolicy,
+          backpressure: outboundWebhookBackpressureConfig,
+          maxAttempts: parseInt(process.env["OUTBOUND_MAX_ATTEMPTS"] || "10", 10),
+        });
+        if (result.retryAfterSeconds) {
+          reply.header("retry-after", result.retryAfterSeconds.toString());
+        }
+        reply.status(result.status).send(result.body);
+      } catch (error) {
+        logger.error("Delivery handoff failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+        reply.status(500).send({ error: "Internal server error" });
+      }
+    });
+
     // -----------------------------------------------------------------------
     // Fedify 2.x HTTP routes (WebFinger, NodeInfo, actor documents)
     // Only registered when the runtime integration flag is on.
@@ -2841,12 +2908,17 @@ async function main() {
         const handleResolutionReader = new DefaultHandleResolutionReader(identityRepo);
 
         // ---- Record reader + CAR exporter ----
-        const recordReader = new DefaultAtRecordReader(
+        // getRecord/listRecords/getRepo now all read ActivityPods' real
+        // Fuseki-backed atproto actions directly, not aliasStore/
+        // repoRegistry (Redis, populated only by the dead legacy Kafka
+        // bridge — see ActivityPodsAtRecordReader's own comment).
+        const recordReader = new ActivityPodsAtRecordReader(
           handleResolutionReader,
-          aliasStore,
-          repoRegistry,
+          process.env["ACTIVITYPODS_URL"] ?? "http://localhost:3000",
         );
-        const carExporter = new DefaultAtCarExporter(repoRegistry);
+        const carExporter = new ActivityPodsAtCarExporter(
+          process.env["ACTIVITYPODS_URL"] ?? "http://localhost:3000",
+        );
 
         // ---- Firehose ----
         const firehoseCursorStore   = new RedisAtFirehoseCursorStore(atRedis, {
@@ -3413,6 +3485,7 @@ async function main() {
           handleResolutionReader,
           firehoseSubscriptions,
           repoRegistry,
+          activityPodsUrl: process.env["ACTIVITYPODS_URL"] ?? "http://localhost:3000",
           identityRepo,
           serverConfig: {
             hostname:           config.atPdsHostname,
@@ -3929,6 +4002,20 @@ async function shutdown(signal: string): Promise<void> {
     if (writeResultStore) {
       await writeResultStore.close();
       logger.info("Write result store closed");
+    }
+
+    if (postSyncWorker) {
+      await postSyncWorker.stop();
+      postSyncWorker = null;
+      logger.info("Post sync worker stopped");
+    }
+
+    // Close PostgreSQL pool
+    try {
+      await pool.end();
+      logger.info("PostgreSQL client pool closed");
+    } catch (dbErr: any) {
+      logger.error("Error closing PostgreSQL pool", { error: dbErr.message });
     }
 
     if (identityWarmupService) {

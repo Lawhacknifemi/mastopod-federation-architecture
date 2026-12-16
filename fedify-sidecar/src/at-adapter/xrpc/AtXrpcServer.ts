@@ -72,6 +72,8 @@ export interface AtXrpcServerDeps {
   handleResolutionReader: HandleResolutionReader;
   firehoseSubscriptions: AtFirehoseSubscriptionManager;
   repoRegistry: AtprotoRepoRegistry;
+  /** Used by describeRepo to query ActivityPods' real collections list directly. */
+  activityPodsUrl: string;
   /** Optional: enables handleIsCorrect round-trip in describeRepo */
   identityRepo?: IdentityBindingRepository;
   // Phase 7: write + session deps (optional — omit to disable write endpoints)
@@ -131,7 +133,6 @@ export class DefaultAtXrpcServer implements AtXrpcServer {
     this.getRepoRoute = new SyncGetRepoRoute({
       carExporter: deps.carExporter,
       handleResolutionReader: deps.handleResolutionReader,
-      repoRegistry: deps.repoRegistry,
       identityRepo: deps.identityRepo,
       externalReadGateway: deps.externalReadGateway,
     });
@@ -215,7 +216,7 @@ export class DefaultAtXrpcServer implements AtXrpcServer {
       : null;
 
     this.describeRepoRoute = new RepoDescribeRepoRoute(
-      deps.repoRegistry,
+      deps.activityPodsUrl,
       deps.handleResolutionReader,
       deps.identityRepo,
       deps.externalReadGateway,

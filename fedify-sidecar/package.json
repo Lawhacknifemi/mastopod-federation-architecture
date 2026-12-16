@@ -19,6 +19,7 @@
     "test:harness": "tsx src/at-adapter/tests/local-harness.ts",
     "test:harness:phase7": "tsx src/at-adapter/tests/Phase7WriteProof.ts",
     "test:live:phase7": "tsx src/at-adapter/tests/Phase7LiveProof.ts",
+    "firehose:listen": "node scripts/listen-local-firehose.js",
     "proof:identity-sync": "tsx src/at-adapter/tests/UnifiedAccountIdentitySyncProof.ts",
     "proof:identity-sync:write-miss": "tsx src/at-adapter/tests/IdentitySyncWriteMissProof.ts",
     "proof:identity-warmup": "tsx src/at-adapter/tests/IdentityWarmupProof.ts",
@@ -80,6 +81,7 @@
     "marked": "^14.0.0",
     "multiformats": "^13.4.2",
     "p-limit": "^5.0.0",
+    "pg": "^8.21.0",
     "pino": "^8.19.0",
     "pino-pretty": "^10.3.1",
     "prom-client": "^15.1.0",
@@ -91,6 +93,7 @@
   },
   "devDependencies": {
     "@types/node": "^20.11.0",
+    "@types/pg": "^8.20.0",
     "@types/ws": "^8.18.1",
     "@typescript-eslint/eslint-plugin": "^8.57.1",
     "@typescript-eslint/parser": "^8.57.1",

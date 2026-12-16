@@ -104,8 +104,8 @@ export class OutboxIntentWorker {
 
     try {
       if (intent.notBeforeMs > 0 && Date.now() < intent.notBeforeMs) {
-        await this.queue.ack("outbox_intent", messageId);
         await this.queue.enqueueOutboxIntent(intent);
+        await this.queue.ack("outbox_intent", messageId);
         metrics.queueMessagesProcessed.inc({ topic: "outbox_intent", status: "deferred" });
         logger.debug("Outbox intent not ready, requeued", {
           intentId: intent.intentId,
@@ -149,12 +149,7 @@ export class OutboxIntentWorker {
         enrichedTargets,
         { maxTargetsPerRequest: Math.max(enrichedTargets.length, 1) },
       );
-      if (normalizedTargets.targets.length === 0) {
-        throw new OutboxIntentProcessingError(
-          "Outbox intent does not contain any valid delivery targets",
-          true,
-        );
-      }
+
 
       if (normalizedTargets.invalidTargetCount > 0 || normalizedTargets.duplicateTargetCount > 0) {
         logger.warn("Outbox intent targets required runtime normalization", {
@@ -202,8 +197,6 @@ export class OutboxIntentWorker {
       const message = error instanceof Error ? error.message : String(error);
       const permanent = this.isPermanentFailure(error);
 
-      await this.queue.ack("outbox_intent", messageId);
-
       const nextAttempt = intent.attempt + 1;
       if (permanent || nextAttempt >= intent.maxAttempts) {
         await this.queue.moveToDlq(
@@ -239,6 +232,8 @@ export class OutboxIntentWorker {
         });
       }
 
+      // Only now that the retry or dead letter is stored may the entry be forgotten.
+      await this.queue.ack("outbox_intent", messageId);
       metrics.queueProcessingLatency.observe(
         { topic: "outbox_intent" },
         Math.max(0, (Date.now() - intent.createdAt) / 1000),

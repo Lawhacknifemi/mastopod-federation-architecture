@@ -4,8 +4,9 @@ set -eu
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 AP_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
 WORK_ROOT=$(CDPATH= cd -- "$AP_ROOT/.." && pwd)
-FEDIFY_ROOT="$WORK_ROOT/mastopod-federation-architecture/fedify-sidecar"
-MEDIA_ROOT="$WORK_ROOT/mastopod-federation-architecture/media-pipeline-sidecar"
+FEDIFY_ROOT="$WORK_ROOT"
+AP_ROOT=$(CDPATH= cd -- "$WORK_ROOT/../activitpod-aptoroto/activitypods" && pwd)
+MEDIA_ROOT="$WORK_ROOT/../media-pipeline-sidecar"
 
 log() {
   printf '%s\n' "[bootstrap] $*"
@@ -124,7 +125,11 @@ main() {
     exit 1
   fi
 
-  ensure_colima
+  if docker info >/dev/null 2>&1; then
+    log "Docker daemon is already running (via OrbStack/Docker Desktop)"
+  else
+    ensure_colima
+  fi
 
   log "starting ActivityPods compose dependencies"
   docker compose -f "$AP_ROOT/pod-provider/docker-compose.yml" up -d
@@ -161,10 +166,10 @@ main() {
   : "${ENABLE_EVENT_PUBLISH:=true}"
   : "${ENABLE_MEDIA_ASSET_SYNC:=true}"
   : "${ENABLE_PROVIDER_CAPABILITIES_ENDPOINT:=true}"
-  AT_LOCAL_FIXTURE=true
-  ENABLE_XRPC_SERVER=false
-  ENABLE_AT_JETSTREAM=false
-  ENABLE_FEDIFY_RUNTIME_INTEGRATION=false
+  : "${AT_LOCAL_FIXTURE:=true}"
+  : "${ENABLE_XRPC_SERVER:=false}"
+  : "${ENABLE_AT_JETSTREAM:=false}"
+  : "${ENABLE_FEDIFY_RUNTIME_INTEGRATION:=false}"
   : "${FRONTEND_PORT:=5000}"
   : "${OPENSEARCH_URL:=http://localhost:9200}"
 
@@ -202,7 +207,7 @@ main() {
   start_bg_if_needed "ActivityPods backend" 3000 "$LOG_DIR/backend-dev.log" "$PID_DIR/backend.pid" \
     npm --prefix "$AP_ROOT/pod-provider/backend" start
   start_bg_if_needed "ActivityPods frontend" "$FRONTEND_PORT" "$LOG_DIR/frontend-dev.log" "$PID_DIR/frontend.pid" \
-    env BROWSER=none npm --prefix "$AP_ROOT/pod-provider/frontend" run dev
+    env BROWSER=none PORT="$FRONTEND_PORT" npm --prefix "$AP_ROOT/pod-provider/frontend" run dev
   start_bg_if_needed "Fedify sidecar" 8080 "$LOG_DIR/sidecar-dev.log" "$PID_DIR/fedify-sidecar.pid" \
     env PORT=8080 HOST=0.0.0.0 npm --prefix "$FEDIFY_ROOT" run server:dev
   start_bg_if_needed "Media pipeline sidecar" "$MEDIA_PIPELINE_PORT" "$LOG_DIR/media-pipeline-dev.log" "$PID_DIR/media-pipeline-sidecar.pid" \
