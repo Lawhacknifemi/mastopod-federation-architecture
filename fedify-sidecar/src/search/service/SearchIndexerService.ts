@@ -5,6 +5,8 @@
  *
  *   ap.firehose.v1  ──►  ApSearchProjector  ──►  SearchEventBus
  *   ap.tombstones.v1                                    │
+ *   at.commit.v1    ──►  AtSearchProjector  ──►         │
+ *   at.ingress.v1                                       │
  *                                                       ▼
  *                                            PublicContentIndexWriter
  *                                                       │
@@ -32,6 +34,9 @@ import { Kafka, Consumer, EachBatchPayload, logLevel } from 'kafkajs';
 import { Client as OpenSearchNativeClient } from '@opensearch-project/opensearch';
 import { logger } from '../../utils/logger.js';
 import { ApSearchProjector } from '../projectors/ApSearchProjector.js';
+import { AtSearchProjector } from '../projectors/AtSearchProjector.js';
+import type { AtCommitV1 } from '../../at-adapter/events/AtRepoEvents.js';
+import type { AtIngressEvent } from '../../at-adapter/ingress/AtIngressEvents.js';
 import { PublicContentIndexWriter } from '../writer/PublicContentIndexWriter.js';
 import { PublicAuthorIndexWriter } from '../writer/PublicAuthorIndexWriter.js';
 import { DefaultOpenSearchClient, DefaultOpenSearchAuthorClient } from '../writer/OpenSearchClient.js';
@@ -68,6 +73,10 @@ export interface SearchIndexerServiceConfig {
   firehoseTopic: string;
   /** V6 tombstone topic (default: ap.tombstones.v1) */
   tombstoneTopic: string;
+  /** Local Bluesky commits (default: at.commit.v1); null leaves them out of search. */
+  atCommitTopic: string | null;
+  /** Verified posts from other Bluesky accounts (default: at.ingress.v1); null leaves them out. */
+  atIngressTopic: string | null;
 
   /** OpenSearch node URL */
   opensearchUrl: string;
@@ -127,6 +136,7 @@ export class SearchIndexerService {
   private readonly consumer: Consumer;
   private readonly bus: SearchEventBus;
   private readonly projector: ApSearchProjector;
+  private readonly atProjector: AtSearchProjector;
   private readonly writer: PublicContentIndexWriter;
   private readonly authorWriter: PublicAuthorIndexWriter;
   private readonly contentStore: DefaultOpenSearchClient | DefaultQdrantContentClient;
@@ -227,6 +237,7 @@ export class SearchIndexerService {
     // ── Projector ────────────────────────────────────────────────────────
     const resolver = identityResolver ?? new PassThroughIdentityAliasResolver();
     this.projector = new ApSearchProjector(resolver, this.bus);
+    this.atProjector = new AtSearchProjector(resolver, this.bus);
   }
 
   /**
@@ -253,7 +264,7 @@ export class SearchIndexerService {
 
     await this.consumer.connect();
     await this.consumer.subscribe({
-      topics: [this.config.firehoseTopic, this.config.tombstoneTopic],
+      topics: this.subscribedTopics(),
       fromBeginning: false,
     });
 
@@ -266,6 +277,8 @@ export class SearchIndexerService {
     logger.info('[SearchIndexerService] Started', {
       firehoseTopic: this.config.firehoseTopic,
       tombstoneTopic: this.config.tombstoneTopic,
+      atCommitTopic: this.config.atCommitTopic,
+      atIngressTopic: this.config.atIngressTopic,
       groupId: this.config.groupId,
       backend: this.config.searchBackend,
     });
@@ -279,6 +292,29 @@ export class SearchIndexerService {
     this.isRunning = false;
     await this.consumer.disconnect();
     logger.info('[SearchIndexerService] Stopped');
+  }
+
+  /** Every topic this indexer reads; the Bluesky topics only when configured. */
+  subscribedTopics(): string[] {
+    return [
+      this.config.firehoseTopic,
+      this.config.tombstoneTopic,
+      this.config.atCommitTopic,
+      this.config.atIngressTopic,
+    ].filter((topic): topic is string => typeof topic === 'string' && topic.length > 0);
+  }
+
+  /** Indexes one decoded message from the given topic. Exposed for tests. */
+  async indexBlueskyMessage(topic: string, event: Record<string, unknown>): Promise<boolean> {
+    if (topic === this.config.atCommitTopic) {
+      await this.atProjector.onAtCommitEvent(event as unknown as AtCommitV1, 'local');
+      return true;
+    }
+    if (topic === this.config.atIngressTopic) {
+      await this.atProjector.onAtIngressEvent(event as unknown as AtIngressEvent);
+      return true;
+    }
+    return false;
   }
 
   // ─── Private ───────────────────────────────────────────────────────────────
@@ -303,6 +339,14 @@ export class SearchIndexerService {
         }
 
         const event = JSON.parse(raw) as Record<string, unknown>;
+
+        // Bluesky records go to the AT projector; the outbox and consent checks below are ActivityPub's.
+        if (await this.indexBlueskyMessage(batch.topic, event)) {
+          resolveOffset(message.offset);
+          await heartbeat();
+          continue;
+        }
+
         const outboxIntentId = extractOutboxIntentId(
           event,
           message.headers as Record<string, Buffer | string | undefined> | undefined,
@@ -380,6 +424,12 @@ export function createSearchIndexerService(
     groupId: process.env['SEARCH_INDEXER_CONSUMER_GROUP'] ?? 'search-indexer-v1',
     firehoseTopic: process.env['REDPANDA_FIREHOSE_TOPIC'] ?? 'ap.firehose.v1',
     tombstoneTopic: process.env['REDPANDA_TOMBSTONE_TOPIC'] ?? 'ap.tombstones.v1',
+    atCommitTopic: blueskyTopic('SEARCH_INDEXER_AT_COMMIT_TOPIC', 'PROTOCOL_BRIDGE_AT_COMMIT_TOPIC', 'at.commit.v1'),
+    atIngressTopic: blueskyTopic(
+      'SEARCH_INDEXER_AT_INGRESS_TOPIC',
+      'PROTOCOL_BRIDGE_AT_VERIFIED_INGRESS_TOPIC',
+      'at.ingress.v1',
+    ),
     opensearchUrl: process.env['OPENSEARCH_URL'] ?? 'http://localhost:9200',
     opensearchUsername: process.env['OPENSEARCH_USERNAME'],
     opensearchPassword: process.env['OPENSEARCH_PASSWORD'],
@@ -403,6 +453,17 @@ export function createSearchIndexerService(
   };
 
   return new SearchIndexerService(config, identityResolver);
+}
+
+/**
+ * A Bluesky topic for the indexer. SEARCH_INDEXER_INDEX_ATPROTO=false leaves Bluesky out of
+ * search entirely; setting a topic variable to an empty string leaves out just that topic.
+ */
+function blueskyTopic(ownVar: string, sharedVar: string, fallback: string): string | null {
+  if (process.env['SEARCH_INDEXER_INDEX_ATPROTO'] === 'false') return null;
+  const own = process.env[ownVar];
+  if (own !== undefined) return own.trim() || null;
+  return process.env[sharedVar]?.trim() || fallback;
 }
 
 function resolveSearchBackend(raw: string | undefined): 'opensearch' | 'qdrant' | 'dual' {
