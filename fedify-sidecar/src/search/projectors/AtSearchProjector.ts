@@ -11,6 +11,7 @@ import { IdentityAliasResolver } from '../identity/IdentityAliasResolver.js';
 import { SearchDocIdStrategy } from '../identity/SearchDocIdStrategy.js';
 import { EventPublisher } from '../../core-domain/events/CoreIdentityEvents.js';
 import { AtCommitV1 } from '../../at-adapter/events/AtRepoEvents.js';
+import type { AtIngressEvent } from '../../at-adapter/ingress/AtIngressEvents.js';
 import { extractAtprotoTagsFromFacets, extractAtprotoTagsFromRecordTags } from '../../utils/hashtags.js';
 import { extractEmojisFromText } from '../../utils/emojis.js';
 
@@ -36,12 +37,9 @@ export class AtSearchProjector {
       const atUri = op.uri || `at://${did}/${op.collection}/${op.rkey}`;
 
       if (op.action === 'delete') {
-        const stableDocId = sourceKind === 'local' && identity.canonicalId
-          ? SearchDocIdStrategy.forLocal(op.rkey) // Assuming rkey maps to canonical ID or we can resolve it
-          : SearchDocIdStrategy.forRemoteAt(atUri);
-
+        // Upserts record the at:// address as an alias, so it finds the document however it is keyed.
         const del: SearchPublicDeleteV1 = {
-          stableDocId,
+          stableDocId: SearchDocIdStrategy.forRemoteAt(atUri),
           reason: 'at_delete',
           deleteMode: 'soft',
           deletedAt: event.emittedAt || new Date().toISOString()
@@ -58,8 +56,12 @@ export class AtSearchProjector {
       const record: any = (op as any).record;
       if (!record) continue;
 
-      const stableDocId = sourceKind === 'local' && identity.canonicalId
-        ? SearchDocIdStrategy.forLocal((op as any).canonicalRefId || op.rkey)
+      // A local post's canonical id ties its Bluesky copy to its ActivityPub copy, so both land in
+      // one document. Bridged records carry it as _bridgeCanonicalRefId. Without one, the post is
+      // keyed by its at:// address.
+      const canonicalRefId = sourceKind === 'local' ? localCanonicalRefId(op, record) : undefined;
+      const stableDocId = canonicalRefId
+        ? SearchDocIdStrategy.forLocal(canonicalRefId)
         : SearchDocIdStrategy.forRemoteAt(atUri);
 
       // Extract media
@@ -98,7 +100,7 @@ export class AtSearchProjector {
       const upsert: SearchPublicUpsertV1 = {
         stableDocId,
         upsertKind: 'full',
-        canonicalContentId: sourceKind === 'local' ? ((op as any).canonicalRefId || op.rkey) : undefined,
+        canonicalContentId: canonicalRefId,
         protocolSource: 'at',
         sourceKind,
         at: {
@@ -130,6 +132,34 @@ export class AtSearchProjector {
       await this.eventPublisher.publish('search.public.upsert.v1', upsert as any);
     }
   }
+
+  /**
+   * Process a verified event from another Bluesky account (at.ingress.v1). Each one carries a
+   * single record operation; identity and account events are not indexed.
+   */
+  async onAtIngressEvent(event: AtIngressEvent): Promise<void> {
+    if (event.eventType !== '#commit' || !event.commit || !event.did) return;
+    const { commit } = event;
+    const commitEvent = {
+      did: event.did,
+      emittedAt: event.verifiedAt,
+      ops: [{
+        action: commit.operation,
+        collection: commit.collection,
+        rkey: commit.rkey,
+        uri: `at://${event.did}/${commit.collection}/${commit.rkey}`,
+        cid: commit.cid ?? undefined,
+        record: commit.record ?? null,
+      }],
+    } as unknown as AtCommitV1;
+    await this.onAtCommitEvent(commitEvent, 'remote');
+  }
+}
+
+function localCanonicalRefId(op: AtCommitV1['ops'][number], record: any): string | undefined {
+  if (typeof op.canonicalRefId === 'string' && op.canonicalRefId) return op.canonicalRefId;
+  const bridged = record?._bridgeCanonicalRefId;
+  return typeof bridged === 'string' && bridged ? bridged : undefined;
 }
 
 function extractQuotedAtUri(embed: any): string | undefined {
